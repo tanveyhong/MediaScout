@@ -13,7 +13,7 @@ audio/video preview before its link is copied or the file is saved.
   completion notifications, and persistent history.
 - Batch URL capture, optional clipboard suggestions, quality/codec/file-size preferences,
   and audio-only YouTube downloads.
-- Secure six-digit pairing between the desktop app and browser companion.
+- One-click pairing: the companion asks, and you approve it in the desktop app.
 - Persistent pairing with live companion health, repair, and credential reset controls.
 - Restorable download queue with configurable concurrency, extractor bandwidth limits,
   bulk capture actions, filename templates, and content-fingerprint duplicate warnings.
@@ -61,7 +61,7 @@ browser:
 2. Enable Developer mode.
 3. Choose **Load unpacked**.
 4. Select `C:\Projects\MediaScout\browser-extension`.
-5. Open the companion popup and enter the six-digit code shown in Media Scout.
+5. Open the companion popup, click **Connect**, then click **Allow** in Media Scout.
 6. Keep Media Scout open and play a supported public video.
 
 The companion sends the public page URL—not browser cookies or media fragments—to the local

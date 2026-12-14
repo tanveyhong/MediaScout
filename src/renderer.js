@@ -43,11 +43,12 @@ function instagramPostKey(media) {
     return "";
   }
 }
-const videoCountElement = document.querySelector("#videoCount");
-const audioCountElement = document.querySelector("#audioCount");
 const totalSizeElement = document.querySelector("#totalSize");
-const workspace = document.querySelector(".workspace");
+const settingsTabs = document.querySelector("#settingsTabs");
+const selectionBar = document.querySelector("#selectionBar");
+const selectionCount = document.querySelector("#selectionCount");
 const navButtons = [...document.querySelectorAll(".nav-button")];
+const tabButtons = [...document.querySelectorAll(".settings-tab")];
 const appViews = [...document.querySelectorAll(".app-view")];
 const pinButton = document.querySelector("#pinButton");
 const minimizeWindowButton = document.querySelector("#minimizeWindow");
@@ -55,7 +56,6 @@ const maximizeWindowButton = document.querySelector("#maximizeWindow");
 const closeWindowButton = document.querySelector("#closeWindow");
 const extensionPath = document.querySelector("#extensionPath");
 const guideExtensionPath = document.querySelector("#guideExtensionPath");
-const pairingCodeElement = document.querySelector("#pairingCode");
 const copyExtensionPathButton = document.querySelector("#copyExtensionPath");
 const showExtensionFolderButton = document.querySelector(
   "#showExtensionFolder",
@@ -123,8 +123,6 @@ const preferenceInputs = {
 };
 
 let count = 0;
-let videoCount = 0;
-let audioCount = 0;
 let totalKnownSize = 0;
 let activePreview = null;
 let previewCodecTimer;
@@ -211,32 +209,42 @@ async function requestDownload(media, setDownloadState = () => {}) {
 
 function updateCount() {
   resultCount.textContent = String(count);
-  videoCountElement.textContent = String(videoCount);
-  audioCountElement.textContent = String(audioCount);
   totalSizeElement.textContent = totalKnownSize
-    ? formatBytes(totalKnownSize)
-    : "—";
+    ? `· ${formatBytes(totalKnownSize)}`
+    : "";
   emptyState.style.display = count === 0 ? "grid" : "none";
   resultsList.style.display = count === 0 ? "none" : "block";
+  updateSelectionBar();
+}
+
+function updateSelectionBar() {
+  const selected = resultsList.querySelectorAll(
+    ".media-selection:checked",
+  ).length;
+  selectionBar.hidden = selected === 0;
+  selectionCount.textContent = `${selected} selected`;
 }
 
 async function selectView(viewName) {
+  const inSettings = tabButtons.some(
+    (button) => button.dataset.view === viewName,
+  );
   navButtons.forEach((button) => {
+    button.classList.toggle(
+      "active",
+      button.dataset.view === (inSettings ? "settings" : viewName),
+    );
+  });
+  tabButtons.forEach((button) => {
     button.classList.toggle("active", button.dataset.view === viewName);
   });
+  settingsTabs.hidden = !inSettings;
   appViews.forEach((view) => {
     view.classList.toggle("active", view.id === `${viewName}View`);
   });
-  workspace.classList.toggle("settings-open", viewName === "settings");
-  workspace.classList.toggle("setup-open", viewName === "setup");
-  workspace.classList.toggle("supports-open", viewName === "supports");
-  workspace.classList.toggle("captures-open", viewName === "captures");
-  workspace.classList.toggle("about-open", viewName === "about");
-  workspace.classList.toggle("library-open", viewName === "library");
-  workspace.classList.toggle("downloads-open", viewName === "downloads");
-  workspace.classList.toggle("diagnostics-open", viewName === "diagnostics");
-  if (viewName === "library") await refreshHistory();
-  if (viewName === "downloads") await refreshDownloadQueue();
+  if (viewName === "library") {
+    await Promise.all([refreshDownloadQueue(), refreshHistory()]);
+  }
   if (viewName === "diagnostics") await refreshDiagnostics();
 }
 
@@ -252,7 +260,7 @@ async function refreshConnectionStatus() {
   const message = status.connected
     ? `Companion connected · ${status.appChannel === "local" ? "Local dev" : "Installed"}${status.manifestVersion ? ` · v${status.manifestVersion}` : ""}`
     : status.bridgeOnline
-      ? "Pairing required"
+      ? "Extension not connected"
       : "Companion bridge offline";
   connectionStatus.classList.toggle("connected", status.connected);
   connectionStatusText.textContent = message;
@@ -265,10 +273,7 @@ async function refreshDownloadQueue() {
   const queue = await window.mediaScout.getDownloadQueue();
   const jobs = [...queue.active, ...queue.queued];
   downloadQueueList.replaceChildren();
-  if (!jobs.length) {
-    downloadQueueList.append(element("p", "No active or queued downloads."));
-    return;
-  }
+  pauseAllDownloadsButton.hidden = !queue.active.length;
   jobs.forEach((job) => {
     const card = element("article", "", "history-card");
     const details = element("div");
@@ -672,7 +677,7 @@ function createMediaCard(media) {
     pinMedia.textContent = pinned ? "Unpin" : "Pin";
     if (pinned) resultsList.prepend(card);
   });
-  fragment.querySelector(".media-card-top").append(pinMedia);
+  fragment.querySelector(".media-actions").prepend(pinMedia);
   fragment.querySelector(".media-time").textContent = new Date(
     media.detectedAt,
   ).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -715,7 +720,6 @@ async function loadInitialPage() {
   extensionPath.textContent = config.extensionPath;
   guideExtensionPath.textContent = config.extensionPath;
   guideExtensionPath.title = config.extensionPath;
-  pairingCodeElement.textContent = config.pairingCode;
   downloadDirectoryElement.textContent = config.downloadDirectory;
   downloadDirectoryElement.title = config.downloadDirectory;
   updatePinState(config.alwaysOnTop);
@@ -728,8 +732,15 @@ async function loadInitialPage() {
   }
 }
 
-navButtons.forEach((button) => {
+[...navButtons, ...tabButtons].forEach((button) => {
   button.addEventListener("click", () => selectView(button.dataset.view));
+});
+
+resultsList.addEventListener("change", updateSelectionBar);
+batchUrls.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey) return;
+  event.preventDefault();
+  batchCaptureButton.click();
 });
 
 for (const [key, input] of Object.entries(preferenceInputs)) {
@@ -748,9 +759,8 @@ for (const [key, input] of Object.entries(preferenceInputs)) {
 }
 
 resetPairingButton.addEventListener("click", async () => {
-  const result = await window.mediaScout.resetPairing();
-  pairingCodeElement.textContent = result.pairingCode;
-  showToast("Pairing reset. Enter the new code in the companion.");
+  await window.mediaScout.resetPairing();
+  showToast("Browsers disconnected. Click Connect in the extension.");
   await refreshConnectionStatus();
 });
 
@@ -769,6 +779,7 @@ batchCaptureButton.addEventListener("click", async () => {
   batchCaptureButton.disabled = true;
   const result = await window.mediaScout.batchCapture(urls);
   batchCaptureButton.disabled = false;
+  batchUrls.value = "";
   const added = result.results.reduce(
     (sum, item) => sum + (item.added || 0),
     0,
@@ -1015,8 +1026,6 @@ confirmRightsButton.addEventListener("click", async () => {
 function resetCaptureShelf() {
   resultsList.replaceChildren();
   count = 0;
-  videoCount = 0;
-  audioCount = 0;
   totalKnownSize = 0;
   capturedMedia.clear();
   capturedInstagramPosts.clear();
@@ -1058,8 +1067,6 @@ window.mediaScout.onDetected((media) => {
     capturedInstagramPosts.set(postKey, card);
   }
   count += 1;
-  if (media.mime.startsWith("audio/")) audioCount += 1;
-  else videoCount += 1;
   totalKnownSize += media.size || 0;
   updateCount();
 });
@@ -1070,6 +1077,7 @@ selectAllMediaButton.addEventListener("click", () => {
   checkboxes.forEach((checkbox) => {
     checkbox.checked = shouldSelect;
   });
+  updateSelectionBar();
 });
 
 saveSelectedMediaButton.addEventListener("click", async () => {
@@ -1105,8 +1113,6 @@ dismissSelectedMediaButton.addEventListener("click", () => {
       capturedInstagramPosts.delete(card.dataset.instagramPostKey);
     }
     count -= 1;
-    if (media?.mime.startsWith("audio/")) audioCount -= 1;
-    else videoCount -= 1;
     totalKnownSize -= media?.size || 0;
     card.remove();
   }
@@ -1124,7 +1130,12 @@ exportSelectedMediaButton.addEventListener("click", async () => {
   if (result.ok) showToast("Capture metadata exported.");
 });
 
+function refreshQueueIfVisible() {
+  if (document.querySelector("#libraryView.active")) refreshDownloadQueue();
+}
+
 window.mediaScout.onDownloadStarted((download) => {
+  refreshQueueIfVisible();
   updateDownloadViews(download.url, { mode: "downloading", percent: 0 });
   showToast(`Downloading ${download.filename}…`);
 });
@@ -1167,6 +1178,8 @@ window.mediaScout.onDownloadProgress((download) => {
   updateDownloadViews(download.url, { detail, mode: "downloading", percent });
 });
 window.mediaScout.onDownloadFinished((download) => {
+  if (document.querySelector("#libraryView.active")) refreshHistory();
+  setTimeout(refreshQueueIfVisible, 200);
   const modes = { cancelled: "idle", completed: "saved" };
   updateDownloadViews(download.url, {
     mode: modes[download.state] || "error",

@@ -2,10 +2,8 @@
 
 const status = document.querySelector("#status");
 const statusText = document.querySelector("#statusText");
-const pairForm = document.querySelector("#pairForm");
-const pairingCode = document.querySelector("#pairingCode");
+const connectButton = document.querySelector("#connectButton");
 const captureButton = document.querySelector("#captureButton");
-const resetButton = document.querySelector("#resetButton");
 const mediaResults = document.querySelector("#mediaResults");
 const clientTarget = document.querySelector("#clientTarget");
 const clientInfo = document.querySelector("#clientInfo");
@@ -67,54 +65,78 @@ function renderMedia(candidates) {
   return urls.length;
 }
 
-function showPaired(paired) {
-  pairForm.hidden = paired;
-}
 function showStatus(online, message) {
   status.classList.toggle("online", online);
   statusText.textContent = message;
 }
 
-async function connect(port, code) {
-  const headers = code ? { "X-Media-Scout-Pairing": code } : {};
-  let response = await fetch(`http://127.0.0.1:${port}/status`, {
-    cache: "no-store",
-    headers,
-  });
-  let payload = await response.json();
-  if (response.ok && !payload.paired && code) {
-    response = await fetch(`http://127.0.0.1:${port}/pair`, {
-      method: "POST",
-      headers,
-    });
-    payload = await response.json();
-  }
-  return { ok: response.ok, payload };
+function showConnection({ connected, detail, canConnect }) {
+  connectButton.hidden = !canConnect;
+  captureButton.disabled = !connected;
+  clientInfo.textContent = detail;
 }
 
 async function selectClient(port) {
   const code = pairingCodes[String(port)] || (port === 48731 ? activeCode : "");
   await chrome.storage.local.set({ bridgePort: port });
-  pairingCode.value = code;
   try {
-    const { ok, payload } = await connect(port, code);
-    const flavor = payload.appChannel === "local" ? "Local dev" : "Installed";
+    const response = await fetch(`http://127.0.0.1:${port}/status`, {
+      cache: "no-store",
+      headers: code ? { "X-Media-Scout-Pairing": code } : {},
+    });
+    const payload = await response.json();
+    const connected = response.ok && payload.paired;
     const version = payload.appVersion ? ` · v${payload.appVersion}` : "";
-    showPaired(ok && payload.paired);
-    clientInfo.textContent = `${flavor}${version} · ${ok && payload.paired ? "connected" : "pairing required"}`;
+    showStatus(connected, connected ? "Connected" : "Not connected");
+    showConnection({
+      canConnect: !connected,
+      connected,
+      detail: connected
+        ? `Media Scout${version}. Play a video to capture it.`
+        : "Click Connect, then Allow in Media Scout.",
+    });
+    return connected;
   } catch {
-    showPaired(false);
-    clientInfo.textContent =
-      port === 48732
-        ? "Local dev client · offline"
-        : "Installed client · offline";
-    showStatus(
-      false,
-      port === 48732
-        ? "Local dev client is offline"
-        : "Installed client is offline",
-    );
+    showStatus(false, "Media Scout is not running");
+    showConnection({
+      canConnect: false,
+      connected: false,
+      detail: "Open the app, then reopen this popup.",
+    });
+    return false;
   }
+}
+
+async function showPairState(state) {
+  if (!state || state.port !== Number(clientTarget.value)) return;
+  if (state.status === "pending") {
+    showStatus(false, "Waiting for you to click Allow");
+    showConnection({
+      canConnect: false,
+      connected: false,
+      detail: `Check that Media Scout shows the number ${state.number}.`,
+    });
+    return;
+  }
+  if (state.status === "approved") {
+    const saved = await chrome.storage.local.get("pairingCodes");
+    pairingCodes = saved.pairingCodes || {};
+    if (await selectClient(state.port)) await detectMedia();
+    return;
+  }
+  const messages = {
+    busy: "Answer the request already open in Media Scout.",
+    denied: "Media Scout declined the request.",
+    expired: "The request timed out. Click Connect again.",
+    offline: "Media Scout closed before answering.",
+    unsupported: "Update Media Scout to connect this extension.",
+  };
+  showStatus(false, "Not connected");
+  showConnection({
+    canConnect: true,
+    connected: false,
+    detail: messages[state.status] || messages.expired,
+  });
 }
 
 async function detectMedia() {
@@ -138,6 +160,7 @@ async function initialize() {
     "bridgePort",
     "pairingCode",
     "pairingCodes",
+    "pairState",
   ]);
   pairingCodes = saved.pairingCodes || {};
   activeCode = saved.pairingCode || "";
@@ -158,7 +181,7 @@ async function initialize() {
   const available = statuses.filter(Boolean);
   for (const option of clientTarget.options) {
     const found = available.find((item) => item.port === Number(option.value));
-    option.hidden = Boolean(available.length && !found);
+    option.hidden = !found;
     if (found)
       option.textContent = `${found.payload.appChannel === "local" ? "Local dev" : "Installed"}${found.payload.appVersion ? ` · v${found.payload.appVersion}` : ""}`;
   }
@@ -166,30 +189,29 @@ async function initialize() {
     ? saved.bridgePort
     : available[0]?.port || saved.bridgePort || 48731;
   clientTarget.value = String(selected);
-  await selectClient(Number(selected));
-  await detectMedia();
+  // Only worth choosing when both apps are running.
+  clientTarget.hidden = available.length < 2;
+  const connected = await selectClient(Number(selected));
+  if (connected) await detectMedia();
+  else if (saved.pairState?.status === "pending") {
+    await showPairState(saved.pairState);
+  }
 }
 
 clientTarget.addEventListener("change", () =>
   selectClient(Number(clientTarget.value)),
 );
-pairForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const port = Number(clientTarget.value);
-  const code = pairingCode.value.trim();
-  if (!/^\d{6}$/.test(code)) return showStatus(false, "Enter the 6-digit code");
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/pair`, {
-      method: "POST",
-      headers: { "X-Media-Scout-Pairing": code },
-    });
-    if (!response.ok) return showStatus(false, "Pairing code rejected");
-    pairingCodes[String(port)] = code;
-    if (port === 48731) activeCode = code;
-    await chrome.storage.local.set({ pairingCode: activeCode, pairingCodes });
-    await selectClient(port);
-  } catch {
-    showStatus(false, "Open the selected Media Scout client to connect");
+connectButton.addEventListener("click", () => {
+  connectButton.hidden = true;
+  clientInfo.textContent = "Asking Media Scout…";
+  chrome.runtime.sendMessage({
+    port: Number(clientTarget.value),
+    type: "pair",
+  });
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.pairState) {
+    showPairState(changes.pairState.newValue);
   }
 });
 captureButton.addEventListener("click", async () => {
@@ -198,16 +220,6 @@ captureButton.addEventListener("click", async () => {
   await detectMedia();
   captureButton.disabled = false;
 });
-resetButton.addEventListener("click", async () => {
-  const port = String(clientTarget.value);
-  delete pairingCodes[port];
-  if (port === "48731") activeCode = "";
-  await chrome.storage.local.set({ pairingCode: activeCode, pairingCodes });
-  pairingCode.value = "";
-  showPaired(false);
-  showStatus(false, "Pairing reset");
-});
-
 initialize().catch(() => {
   showStatus(false, "Open Media Scout to connect");
   renderMedia([]);

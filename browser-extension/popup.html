@@ -56,19 +56,9 @@
       [hidden] {
         display: none !important;
       }
-      form {
-        display: flex;
-        gap: 8px;
-        margin: 12px 0;
-      }
-      input {
-        min-width: 0;
-        flex: 1;
-        padding: 8px;
-        color: inherit;
-        border: 1px solid #604b54;
-        border-radius: 6px;
-        background: #171216;
+      #connectButton {
+        width: 100%;
+        margin: 4px 0 8px;
       }
       button {
         padding: 8px 12px;
@@ -151,32 +141,17 @@
     <div id="status" class="status">
       <span class="dot"></span><span id="statusText">Checking…</span>
     </div>
-    <select id="clientTarget" aria-label="Media Scout client">
+    <select id="clientTarget" aria-label="Media Scout client" hidden>
       <option value="48731">Installed client</option>
       <option value="48732">Local development client</option>
     </select>
-    <p id="clientInfo" aria-live="polite">Checking clients…</p>
-    <form id="pairForm">
-      <input
-        id="pairingCode"
-        inputmode="numeric"
-        maxlength="6"
-        placeholder="6-digit code"
-      />
-      <button type="submit">Pair</button>
-    </form>
+    <button id="connectButton" type="button" hidden>Connect</button>
+    <p id="clientInfo" aria-live="polite">Checking Media Scout…</p>
     <button id="captureButton" class="secondary" type="button">
       Detect current media
     </button>
-    <button id="resetButton" class="secondary" type="button">
-      Reset saved pairing
-    </button>
     <div class="results-title">Detected media</div>
     <div id="mediaResults" hidden></div>
-    <p>
-      Pair once, then play media. Use Detect current media to send it to Media
-      Scout for download.
-    </p>
     <script src="popup.js"></script>
   </body>
 </html>

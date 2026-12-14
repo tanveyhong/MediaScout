@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const net = require("node:net");
+const { once } = require("node:events");
 const { startCaptureBridge } = require("../src/capture-bridge");
 
 test("rejects page resolution from ordinary web origins", async () => {
@@ -346,4 +347,90 @@ test("rejects a web page preflight for the pairing header", async () => {
   } finally {
     server.shutdown();
   }
+});
+
+async function withBridge(options, run) {
+  const server = startCaptureBridge(() => {}, 0, undefined, options);
+  await once(server, "listening");
+  try {
+    await run(`http://127.0.0.1:${server.address().port}`, server);
+  } finally {
+    server.shutdown();
+  }
+}
+
+const EXTENSION = { Origin: "chrome-extension://abcdefgh" };
+
+test("issues a key only after the user allows the extension", async () => {
+  const tokens = new Set();
+  let answer;
+  const approvePairing = () => new Promise((resolve) => (answer = resolve));
+  await withBridge(
+    { approvePairing, pairingCode: "123456", tokens },
+    async (base, server) => {
+      const asked = await fetch(`${base}/pair-request`, {
+        headers: EXTENSION,
+        method: "POST",
+      });
+      const { number, requestId } = await asked.json();
+      assert.match(number, /^\d{2}$/);
+      const again = await fetch(`${base}/pair-request`, {
+        headers: EXTENSION,
+        method: "POST",
+      });
+      assert.equal(again.status, 429);
+      const poll = () =>
+        fetch(`${base}/pair-request/${requestId}`).then((r) => r.json());
+      assert.equal((await poll()).status, "pending");
+      assert.equal(server.isPaired(), false);
+      answer(true);
+      const { status, token } = await poll();
+      assert.equal(status, "approved");
+      assert.ok(tokens.has(token));
+      const commands = await fetch(`${base}/commands`, {
+        headers: { "X-Media-Scout-Pairing": token },
+      });
+      assert.equal(commands.status, 200);
+      // The key is handed out once.
+      assert.equal((await poll()).status, "expired");
+      tokens.clear();
+      const revoked = await fetch(`${base}/commands`, {
+        headers: { "X-Media-Scout-Pairing": token },
+      });
+      assert.equal(revoked.status, 403);
+    },
+  );
+});
+
+test("refuses web pages and declined requests", async () => {
+  const tokens = new Set();
+  await withBridge(
+    { approvePairing: async () => false, tokens },
+    async (base) => {
+      const web = await fetch(`${base}/pair-request`, {
+        headers: { Origin: "https://example.com" },
+        method: "POST",
+      });
+      assert.equal(web.status, 403);
+      const asked = await fetch(`${base}/pair-request`, {
+        headers: EXTENSION,
+        method: "POST",
+      });
+      const { requestId } = await asked.json();
+      const result = await fetch(`${base}/pair-request/${requestId}`);
+      assert.equal((await result.json()).status, "denied");
+      assert.equal(tokens.size, 0);
+    },
+  );
+});
+
+test("stops accepting the old code after repeated wrong guesses", async () => {
+  await withBridge({ pairingCode: "123456" }, async (base) => {
+    const status = (code) =>
+      fetch(`${base}/status`, {
+        headers: { "X-Media-Scout-Pairing": code },
+      }).then((r) => r.json());
+    for (let guess = 0; guess < 20; guess += 1) await status("000000");
+    assert.equal((await status("123456")).paired, false);
+  });
 });

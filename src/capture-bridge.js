@@ -16,6 +16,8 @@ const ALLOWED_EXTENSION_ORIGINS =
 const PROXY_TTL_MS = 30 * 60 * 1000;
 const MAX_MEDIA_PROXIES = 5_000;
 const MAX_CAPTURE_PAYLOAD = 1024 * 1024;
+const PAIR_REQUEST_TTL_MS = 60 * 1000;
+const MAX_WRONG_CODES = 20;
 
 function isAllowedOrigin(origin) {
   return ALLOWED_EXTENSION_ORIGINS.test(String(origin || ""));
@@ -122,12 +124,59 @@ function startCaptureBridge(
   const resolvePublicPageImpl =
     bridgeOptions.resolvePublicPage || resolvePublicPage;
   const pairingCode = String(bridgeOptions.pairingCode || "");
+  // Keys issued to extensions the user clicked Allow for. The caller owns the
+  // list, so it survives a bridge restart and can be revoked.
+  const tokens = bridgeOptions.tokens || new Set();
+  const approvePairing = bridgeOptions.approvePairing;
+  const pairRequestTtlMs =
+    bridgeOptions.pairRequestTtlMs || PAIR_REQUEST_TTL_MS;
+  let pairRequest = null;
   let pairedOrigin = "";
   let pairedByCode = false;
+  let wrongCodes = 0;
+  const startPairRequest = () => {
+    const controller = new AbortController();
+    const entry = {
+      id: crypto.randomUUID(),
+      number: String(crypto.randomInt(10, 100)),
+      status: "pending",
+      token: "",
+    };
+    const settle = (approved) => {
+      if (entry.status !== "pending") return;
+      clearTimeout(timer);
+      entry.status = approved ? "approved" : "denied";
+      if (!approved) return;
+      entry.token = crypto.randomBytes(32).toString("hex");
+      tokens.add(entry.token);
+      bridgeOptions.onTokensChanged?.();
+    };
+    const timer = setTimeout(() => {
+      entry.status = "expired";
+      controller.abort();
+    }, pairRequestTtlMs);
+    timer.unref?.();
+    pairRequest = entry;
+    Promise.resolve(
+      approvePairing({ number: entry.number, signal: controller.signal }),
+    ).then(
+      (approved) => settle(approved === true),
+      () => settle(false),
+    );
+    return entry;
+  };
   const extensionAuthorized = (origin, request) => {
-    const codeMatches =
-      Boolean(pairingCode) &&
-      request?.headers["x-media-scout-pairing"] === pairingCode;
+    if (origin && !isAllowedOrigin(origin)) return false;
+    const key = String(request?.headers["x-media-scout-pairing"] || "");
+    if (tokens.has(key)) {
+      pairedByCode = true;
+      return true;
+    }
+    // The six-digit code is only kept for extensions paired before approval
+    // keys existed, and stops working if something keeps guessing at it.
+    const codeUsable = Boolean(pairingCode) && wrongCodes < MAX_WRONG_CODES;
+    const codeMatches = codeUsable && key === pairingCode;
+    if (/^\d{6}$/.test(key) && key !== pairingCode) wrongCodes += 1;
     // Chrome omits Origin on an extension's GET requests to a host it has
     // permission for, so the saved code alone reconnects it after a restart.
     // Web pages cannot send the custom header without a preflight carrying
@@ -138,14 +187,8 @@ function startCaptureBridge(
     }
     if (!isAllowedOrigin(origin)) return false;
     if (!pairedOrigin && !pairingCode) pairedOrigin = origin;
-    if (
-      !pairedOrigin &&
-      pairingCode &&
-      request?.headers["x-media-scout-pairing"] === pairingCode
-    ) {
-      pairedOrigin = origin;
-    }
-    return origin === pairedOrigin;
+    if (!pairedOrigin && codeMatches) pairedOrigin = origin;
+    return origin === pairedOrigin && (!key || codeMatches || !pairingCode);
   };
   const pruneMediaProxies = () => {
     const cutoff = Date.now() - proxyTtlMs;
@@ -437,6 +480,47 @@ function startCaptureBridge(
         return;
       }
       json(response, 200, { ok: true, paired: true }, origin);
+      return;
+    }
+
+    if (request.method === "POST" && request.url === "/pair-request") {
+      if (!isAllowedOrigin(origin) || !approvePairing) {
+        json(response, 403, {
+          ok: false,
+          message: "Extension origin required.",
+        });
+        return;
+      }
+      if (pairRequest?.status === "pending") {
+        json(
+          response,
+          429,
+          { ok: false, message: "Answer the request already open in the app." },
+          origin,
+        );
+        return;
+      }
+      const { id, number } = startPairRequest();
+      json(response, 202, { ok: true, number, requestId: id }, origin);
+      return;
+    }
+
+    const pairStatus =
+      request.method === "GET" &&
+      request.url?.match(/^\/pair-request\/([a-f0-9-]+)$/i);
+    if (pairStatus) {
+      // The unguessable request id is the credential here; Chrome sends no
+      // Origin on an extension GET.
+      if (
+        (origin && !isAllowedOrigin(origin)) ||
+        pairRequest?.id !== pairStatus[1]
+      ) {
+        json(response, 404, { ok: false, status: "expired" }, origin);
+        return;
+      }
+      const { status, token } = pairRequest;
+      if (status !== "pending") pairRequest = null;
+      json(response, 200, { ok: true, status, token }, origin);
       return;
     }
 

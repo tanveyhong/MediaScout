@@ -311,7 +311,58 @@ async function resolvePage(pageUrl, media = {}) {
   }
 }
 
+// Runs here, not in the popup: the popup closes as soon as the app takes focus.
+async function pairWithApp(port) {
+  const base = `http://127.0.0.1:${port}/pair-request`;
+  const report = (state) =>
+    chrome.storage.local.set({ pairState: { port, ...state } });
+  try {
+    const response = await fetch(base, { method: "POST" });
+    if (!response.ok) {
+      await report({
+        status: response.status === 429 ? "busy" : "unsupported",
+      });
+      return;
+    }
+    const { number, requestId } = await response.json();
+    await report({ number, status: "pending" });
+    await chrome.action.setBadgeText({ text: number });
+    const deadline = Date.now() + 65_000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      const poll = await fetch(`${base}/${requestId}`, { cache: "no-store" });
+      const { status, token } = await poll.json();
+      if (status === "pending") {
+        // Extension API calls keep the worker alive while the user decides.
+        await report({ number, status });
+        continue;
+      }
+      if (status === "approved") {
+        const { pairingCodes = {} } =
+          await chrome.storage.local.get("pairingCodes");
+        await chrome.storage.local.set({
+          pairingCodes: { ...pairingCodes, [String(port)]: token },
+        });
+      }
+      await report({ status });
+      return;
+    }
+    await report({ status: "expired" });
+  } catch {
+    await report({ status: "offline" });
+  } finally {
+    await chrome.action.setBadgeText({ text: "" });
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (
+    message?.type === "pair" &&
+    sender.url === chrome.runtime.getURL("popup.html")
+  ) {
+    pairWithApp(message.port);
+    return;
+  }
   if (message?.type === "capture-active") {
     (async () => {
       const [tab] = await chrome.tabs.query({

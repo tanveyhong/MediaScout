@@ -49,6 +49,7 @@ const APP_ICON_PATH = path.resolve(
 );
 let pairingCode = "";
 let encryptedPairingCode = "";
+const companionTokens = new Set();
 let mainWindow;
 let tray;
 let captureBridge;
@@ -162,6 +163,21 @@ function loadSettings() {
       // A credential from another OS account or installation is replaced below.
     }
   }
+  if (
+    safeStorage.isEncryptionAvailable() &&
+    typeof settings.encryptedCompanionTokens === "string"
+  ) {
+    try {
+      const saved = JSON.parse(
+        safeStorage.decryptString(
+          Buffer.from(settings.encryptedCompanionTokens, "base64"),
+        ),
+      );
+      for (const token of saved) companionTokens.add(token);
+    } catch {
+      // Unreadable keys only mean the extension asks to connect again.
+    }
+  }
   if (!pairingCode) {
     pairingCode = crypto.randomInt(100_000, 1_000_000).toString();
   }
@@ -180,6 +196,11 @@ function saveSettings() {
         alwaysOnTop,
         downloadDirectory,
         downloadRightsConfirmed: false,
+        encryptedCompanionTokens: safeStorage.isEncryptionAvailable()
+          ? safeStorage
+              .encryptString(JSON.stringify([...companionTokens].slice(-10)))
+              .toString("base64")
+          : "",
         encryptedPairingCode,
         preferences,
       },
@@ -1328,6 +1349,26 @@ function configureMediaSession() {
   });
 }
 
+async function approveCompanion({ number, signal }) {
+  showMainWindow();
+  mainWindow.flashFrame(true);
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    buttons: ["Allow", "Deny"],
+    cancelId: 1,
+    defaultId: 1,
+    detail:
+      `The extension icon should show the number ${number}. ` +
+      "Allow only if you just clicked Connect.",
+    message: "A browser extension wants to connect to Media Scout.",
+    noLink: true,
+    signal,
+    title: "Connect browser extension",
+    type: "question",
+  });
+  mainWindow.flashFrame(false);
+  return response === 0 && !signal.aborted;
+}
+
 function launchCaptureBridge() {
   clearTimeout(captureBridgeRetryTimer);
   captureBridge = startCaptureBridge(
@@ -1347,6 +1388,9 @@ function launchCaptureBridge() {
     {
       log: (...args) => appData?.log(...args),
       pairingCode,
+      tokens: companionTokens,
+      onTokensChanged: saveSettings,
+      approvePairing: approveCompanion,
       appChannel: APP_CHANNEL,
       appVersion: app.getVersion(),
     },
@@ -1707,10 +1751,11 @@ ipcMain.handle("extension:reset-pairing", () => {
   encryptedPairingCode = safeStorage.isEncryptionAvailable()
     ? safeStorage.encryptString(pairingCode).toString("base64")
     : "";
+  companionTokens.clear();
   saveSettings();
   captureBridge?.shutdown();
   launchCaptureBridge();
-  return { ok: true, pairingCode };
+  return { ok: true };
 });
 
 ipcMain.handle("page:resolve", async (_event, rawUrl) => {
@@ -2092,6 +2137,7 @@ ipcMain.handle("privacy:clear-data", async () => {
   detectedKeys.clear();
   mediaReferers.clear();
   preferences = { ...DEFAULT_PREFERENCES };
+  companionTokens.clear();
   fs.rmSync(settingsPath(), { force: true });
   const previewDirectory = path.join(
     app.getPath("temp"),

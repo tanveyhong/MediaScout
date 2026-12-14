@@ -79,56 +79,48 @@
           data-view="browser"
           title="Captured media"
         >
-          <span class="nav-icon">⌂</span><span class="nav-label">Browser</span>
+          <span class="nav-icon">⌂</span><span class="nav-label">Shelf</span>
         </button>
-        <button class="nav-button" data-view="library" title="Download history">
-          <span class="nav-icon">▣</span><span class="nav-label">Library</span>
-        </button>
-        <button class="nav-button" data-view="downloads" title="Download queue">
-          <span class="nav-icon">↓</span
-          ><span class="nav-label">Downloads</span>
-        </button>
-        <button class="nav-button" data-view="setup" title="Extension setup">
-          <svg class="nav-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M8.5 3.5v4m7-4v4M5 9h14v3a7 7 0 0 1-14 0V9Zm7 10v2" />
-          </svg>
-          <span class="nav-label">Extension setup</span>
-        </button>
-        <button class="nav-button" data-view="supports" title="Supported sites">
-          <svg class="nav-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="8.5" />
-            <path
-              d="M3.5 12h17M12 3.5c2.4 2.3 3.5 5.1 3.5 8.5S14.4 18.2 12 20.5C9.6 18.2 8.5 15.4 8.5 12S9.6 5.8 12 3.5Z"
-            />
-          </svg>
-          <span class="nav-label">Supported sites</span>
+        <button class="nav-button" data-view="library" title="Downloads">
+          <span class="nav-icon">↓</span><span class="nav-label">Library</span>
         </button>
         <button class="nav-button" data-view="settings" title="Settings">
           <span class="nav-icon">⚙</span><span class="nav-label">Settings</span>
         </button>
-        <button class="nav-button" data-view="diagnostics" title="Diagnostics">
-          <span class="nav-icon">◌</span
-          ><span class="nav-label">Diagnostics</span>
-        </button>
-        <button class="nav-button nav-info" data-view="about" title="About">
-          <span class="nav-icon">ⓘ</span><span class="nav-label">About</span>
-        </button>
       </nav>
 
       <div class="workspace">
+        <nav
+          id="settingsTabs"
+          class="settings-tabs"
+          aria-label="Settings"
+          hidden
+        >
+          <button class="settings-tab" data-view="settings">General</button>
+          <button class="settings-tab" data-view="setup">
+            Extension setup
+          </button>
+          <button class="settings-tab" data-view="supports">
+            Supported sites
+          </button>
+          <button class="settings-tab" data-view="diagnostics">
+            Diagnostics
+          </button>
+          <button class="settings-tab" data-view="about">About</button>
+        </nav>
         <main id="browserView" class="app-view active">
           <aside class="results-panel">
-            <details class="batch-capture">
-              <summary>Batch capture or paste URLs</summary>
+            <div class="paste-bar">
               <textarea
                 id="batchUrls"
-                rows="3"
-                placeholder="Paste one supported public URL per line"
+                rows="1"
+                aria-label="Paste URLs"
+                placeholder="Paste a URL and press Enter (Shift+Enter for more lines)"
               ></textarea>
               <button id="batchCaptureButton" class="primary-button">
-                Resolve URLs
+                Add
               </button>
-            </details>
+            </div>
             <div id="clipboardSuggestion" class="clipboard-suggestion" hidden>
               <span id="clipboardSuggestionText"></span>
               <button id="acceptClipboardButton" class="primary-button">
@@ -139,34 +131,34 @@
               </button>
             </div>
             <div class="results-heading">
-              <div>
-                <span class="eyebrow">Capture shelf</span>
-                <h2><span id="resultCount">0</span> unique files</h2>
+              <h2>
+                <span id="resultCount">0</span> files
+                <span id="totalSize" class="total-size"></span>
+              </h2>
+              <div id="selectionBar" class="selection-bar" hidden>
+                <span id="selectionCount"></span>
+                <button id="saveSelectedMedia" class="primary-button">
+                  Save
+                </button>
+                <button id="dismissSelectedMedia" class="quiet-button">
+                  Dismiss
+                </button>
+                <button id="exportSelectedMedia" class="quiet-button">
+                  Export
+                </button>
               </div>
               <div class="results-heading-actions">
                 <button id="selectAllMedia" class="quiet-button">
                   Select all
                 </button>
-                <button id="saveSelectedMedia" class="quiet-button">
-                  Save selected
-                </button>
-                <button id="dismissSelectedMedia" class="quiet-button">
-                  Dismiss selected
-                </button>
-                <button id="exportSelectedMedia" class="quiet-button">
-                  Export metadata
-                </button>
-                <button id="forceRefreshButton" class="primary-button">
-                  Force refresh
+                <button
+                  id="forceRefreshButton"
+                  class="quiet-button"
+                  title="Capture the active browser tab again"
+                >
+                  Refresh
                 </button>
                 <button id="clearButton" class="quiet-button">Clear</button>
-              </div>
-            </div>
-            <div class="summary-strip">
-              <div><strong id="videoCount">0</strong><span>Video</span></div>
-              <div><strong id="audioCount">0</strong><span>Audio</span></div>
-              <div>
-                <strong id="totalSize">—</strong><span>Known size</span>
               </div>
             </div>
             <div id="emptyState" class="empty-state">
@@ -180,14 +172,17 @@
 
         <section id="libraryView" class="page-view app-view">
           <header class="page-heading">
-            <div>
-              <span class="eyebrow">History</span>
-              <h2>Download library</h2>
+            <h2>Library</h2>
+            <div class="history-actions">
+              <button id="pauseAllDownloads" class="quiet-button">
+                Pause active
+              </button>
+              <button id="clearHistoryButton" class="quiet-button">
+                Clear history
+              </button>
             </div>
-            <button id="clearHistoryButton" class="quiet-button">
-              Clear history
-            </button>
           </header>
+          <div id="downloadQueueList" class="history-list queue-list"></div>
           <input
             id="historySearch"
             type="search"
@@ -209,19 +204,6 @@
           <div id="historyList" class="history-list"></div>
         </section>
 
-        <section id="downloadsView" class="page-view app-view">
-          <header class="page-heading">
-            <div>
-              <span class="eyebrow">Transfers</span>
-              <h2>Download queue</h2>
-            </div>
-            <button id="pauseAllDownloads" class="quiet-button">
-              Pause active
-            </button>
-          </header>
-          <div id="downloadQueueList" class="history-list"></div>
-        </section>
-
         <section id="settingsView" class="page-view app-view">
           <header class="page-heading">
             <div>
@@ -232,7 +214,6 @@
           </header>
           <div class="settings-grid">
             <article class="settings-card download-location-card">
-              <div class="settings-card-icon">↓</div>
               <div>
                 <h3>Download location</h3>
                 <p>Choose where saved media files are stored.</p>
@@ -243,10 +224,8 @@
                   </button>
                 </div>
               </div>
-              <span class="chevron">›</span>
             </article>
             <article class="settings-card">
-              <div class="settings-card-icon">◉</div>
               <div>
                 <h3>Browser companion</h3>
                 <p>
@@ -254,13 +233,11 @@
                 </p>
                 <p id="companionHealth">Checking companion health...</p>
                 <button id="resetPairing" class="quiet-button">
-                  Reset pairing
+                  Disconnect browsers
                 </button>
               </div>
-              <span class="chevron">›</span>
             </article>
             <article class="settings-card">
-              <div class="settings-card-icon">＋</div>
               <div>
                 <h3>Install the development extension</h3>
                 <p>Load this folder as an unpacked extension:</p>
@@ -268,10 +245,8 @@
                   >C:\Projects\MediaScout\browser-extension</code
                 >
               </div>
-              <span class="chevron">›</span>
             </article>
             <article class="settings-card">
-              <div class="settings-card-icon">⚙</div>
               <div class="preference-controls">
                 <h3>Capture preferences</h3>
                 <label>
@@ -347,7 +322,6 @@
               </div>
             </article>
             <article class="settings-card">
-              <div class="settings-card-icon">⌫</div>
               <div>
                 <h3>Privacy controls</h3>
                 <p>
@@ -450,8 +424,8 @@
                     </div>
                   </div>
                   <p>
-                    Pairing code: <strong id="pairingCode">Loading…</strong>.
-                    Enter this code in the companion popup.
+                    Open the companion popup, click Connect, then click Allow in
+                    Media Scout.
                   </p>
                 </div>
               </article>
@@ -477,7 +451,7 @@
               <div class="setup-finish">
                 <div>
                   <strong>Ready to test?</strong>
-                  <span>Return to the Capture Shelf and play some media.</span>
+                  <span>Return to the Shelf and play some media.</span>
                 </div>
                 <button
                   id="returnToCapture"
@@ -584,27 +558,10 @@
           <span class="play-symbol">▶</span><span class="audio-symbol">♪</span>
         </button>
         <div class="media-content">
-          <div class="media-card-top">
-            <span class="media-type"></span><span class="media-time"></span>
-          </div>
           <strong class="media-host"></strong>
           <div class="media-meta">
-            <span class="media-size"></span><span class="media-source"></span>
-          </div>
-          <label class="quality-control">
-            <span>Quality</span>
-            <select
-              class="quality-select"
-              aria-label="Choose media quality"
-            ></select>
-          </label>
-          <div class="media-actions">
-            <button class="download-button primary-button">
-              <span class="download-icon"></span
-              ><span class="download-label">Save</span>
-            </button>
-            <button class="cancel-download quiet-button" hidden>Cancel</button>
-            <button class="pause-download quiet-button" hidden>Pause</button>
+            <span class="media-type"></span><span class="media-size"></span>
+            <span class="media-source"></span><span class="media-time"></span>
           </div>
           <div class="download-feedback" aria-live="polite">
             <div class="download-feedback-row">
@@ -615,6 +572,20 @@
               <span class="download-fill"></span>
             </div>
           </div>
+        </div>
+        <label class="quality-control">
+          <select
+            class="quality-select"
+            aria-label="Choose media quality"
+          ></select>
+        </label>
+        <div class="media-actions">
+          <button class="download-button primary-button">
+            <span class="download-icon"></span
+            ><span class="download-label">Save</span>
+          </button>
+          <button class="cancel-download quiet-button" hidden>Cancel</button>
+          <button class="pause-download quiet-button" hidden>Pause</button>
         </div>
       </article>
     </template>
