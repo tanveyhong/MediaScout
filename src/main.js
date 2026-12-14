@@ -2213,6 +2213,20 @@ ipcMain.handle("update:download", async () => {
   return { ok: true };
 });
 
-ipcMain.handle("update:install", () => {
-  updater.quitAndInstall();
+ipcMain.handle("update:install", async () => {
+  if (activeQueueJobs.size) {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      buttons: ["Update now", "Later"],
+      cancelId: 1,
+      defaultId: 1,
+      message: "Downloads are still running.",
+      detail: "Updating restarts Media Scout and starts them again.",
+      noLink: true,
+      type: "question",
+    });
+    if (response !== 0) return;
+  }
+  appClosing = true;
+  // Install silently over the current version, then reopen.
+  updater.quitAndInstall(true, true);
 });

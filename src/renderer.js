@@ -100,6 +100,9 @@ const downloadUpdateButton = document.querySelector("#downloadUpdate");
 const installUpdateButton = document.querySelector("#installUpdate");
 const updateStatusElement = document.querySelector("#updateStatus");
 const clearPrivateDataButton = document.querySelector("#clearPrivateData");
+const updateButton = document.querySelector("#updateButton");
+let updateRequested = false;
+let updateVersion = "";
 const connectionStatus = document.querySelector("#connectionStatus");
 const connectionStatusText = document.querySelector("#connectionStatusText");
 const companionHealth = document.querySelector("#companionHealth");
@@ -810,7 +813,46 @@ downloadUpdateButton.addEventListener("click", () =>
 installUpdateButton.addEventListener("click", () =>
   window.mediaScout.installUpdate(),
 );
+function showUpdateButton(status) {
+  if (status.version) updateVersion = status.version;
+  if (status.state === "available") {
+    updateButton.textContent = `Update to v${updateVersion}`;
+    updateButton.disabled = false;
+    updateButton.hidden = false;
+  } else if (status.state === "downloading") {
+    updateButton.textContent = `Updating… ${status.percent}%`;
+    updateButton.disabled = true;
+    updateButton.hidden = false;
+  } else if (status.state === "ready") {
+    updateButton.textContent = "Restart to update";
+    updateButton.disabled = false;
+    updateButton.hidden = false;
+    // One click was enough if it was made here.
+    if (updateRequested) window.mediaScout.installUpdate();
+    updateRequested = false;
+  } else if (status.state === "error" && updateRequested) {
+    updateRequested = false;
+    updateButton.textContent = "Retry update";
+    updateButton.disabled = false;
+    showToast("The update could not be downloaded.");
+  } else if (status.state === "current") {
+    updateButton.hidden = true;
+  }
+}
+
+updateButton.addEventListener("click", async () => {
+  if (updateButton.textContent === "Restart to update") {
+    await window.mediaScout.installUpdate();
+    return;
+  }
+  updateRequested = true;
+  updateButton.disabled = true;
+  updateButton.textContent = "Updating…";
+  await window.mediaScout.downloadUpdate().catch(() => {});
+});
+
 window.mediaScout.onUpdateStatus((status) => {
+  showUpdateButton(status);
   const latestVersion = status.version ? `v${status.version}` : "";
   const statusMessages = {
     checking: "Checking GitHub Releases for updates…",

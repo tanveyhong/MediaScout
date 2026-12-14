@@ -1863,3 +1863,13 @@ body {
     display: none;
   }
 }
+
+#updateButton {
+  min-height: 30px;
+  font-size: 12px;
+  -webkit-app-region: no-drag;
+}
+
+#updateButton[hidden] {
+  display: none;
+}
