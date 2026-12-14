@@ -7,6 +7,7 @@ const { Readable } = require("node:stream");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
 const { classifyMedia, parseHttpUrl } = require("./policy");
+const { NOTHING_READ, READ_ONE_FRAME } = require("./media-check");
 const { resolvePublicPage } = require("./page-resolver");
 const { decodePlaylist, decodeSegment } = require("./reanime-resolver");
 
@@ -32,10 +33,15 @@ function probeMedia(url, pageUrl) {
       ffmpegPath,
       [
         "-hide_banner",
-        "-headers",
-        `Referer: ${pageUrl}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n`,
+        ...(/^https?:/i.test(url)
+          ? [
+              "-headers",
+              `Referer: ${pageUrl}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n`,
+            ]
+          : []),
         "-i",
         url,
+        ...READ_ONE_FRAME,
       ],
       { windowsHide: true },
     );
@@ -56,6 +62,7 @@ function probeMedia(url, pageUrl) {
       resolve({
         audioCodec: audio?.[1]?.toLowerCase() || "",
         duration: duration?.[1] || "",
+        empty: NOTHING_READ.test(stderr),
         height: Number(dimensions?.[2]) || 0,
         url,
         videoCodec: video?.[1]?.toLowerCase() || "",
@@ -601,7 +608,10 @@ function startCaptureBridge(
             await Promise.all(
               candidates.map((url) => probeMediaImpl(url, page.href)),
             )
-          ).filter((probe) => !IMAGE_CODECS.test(probe.videoCodec || ""));
+          ).filter(
+            (probe) =>
+              !probe.empty && !IMAGE_CODECS.test(probe.videoCodec || ""),
+          );
           selectedCapturedMedia =
             probes.find(
               (probe) =>
@@ -849,5 +859,6 @@ module.exports = {
   ALLOWED_EXTENSION_ORIGINS,
   DEFAULT_BRIDGE_PORT,
   isAllowedOrigin,
+  probeMedia,
   startCaptureBridge,
 };

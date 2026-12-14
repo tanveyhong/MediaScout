@@ -26,6 +26,7 @@ const { AppData } = require("./app-data");
 const { configureUpdates } = require("./update-service");
 const { classifyMedia, parseHttpUrl } = require("./policy");
 const { ffmpegInput, refererFor, USER_AGENT } = require("./media-headers");
+const { hasMediaData } = require("./media-check");
 const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
 const {
   createAnonymousDouyinSession,
@@ -684,8 +685,13 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
         fs.rmSync(temporaryPath, { force: true });
       finish("interrupted");
     });
-    child.once("exit", (code) => {
-      if (code !== 0 || !fs.existsSync(temporaryPath)) {
+    child.once("exit", async (code) => {
+      // ffmpeg reports success even when the sources held no media.
+      if (
+        code !== 0 ||
+        !fs.existsSync(temporaryPath) ||
+        !(await hasMediaData(ffmpegPath, temporaryPath))
+      ) {
         if (fs.existsSync(temporaryPath))
           fs.rmSync(temporaryPath, { force: true });
         finish("interrupted");
@@ -843,8 +849,12 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       fs.rmSync(temporaryPath, { force: true });
       finish("interrupted");
     });
-    child.once("exit", (code) => {
-      if (code !== 0 || !fs.existsSync(temporaryPath)) {
+    child.once("exit", async (code) => {
+      if (
+        code !== 0 ||
+        !fs.existsSync(temporaryPath) ||
+        !(await hasMediaData(ffmpegPath, temporaryPath))
+      ) {
         if (!child.cancelled) {
           appData?.log("error", "hls-download-failed", {
             pageUrl,
