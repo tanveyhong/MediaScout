@@ -316,3 +316,35 @@ test("resolves one combined Bilibili progressive MP4", async () => {
   assert.equal(result.candidateSizes[result.candidates[0]], 27_169_211);
   assert.equal(result.thumbnail, "https://cdn.example/bilibili-cover.jpg");
 });
+
+test("falls back to the extractor when Bilibili API blocks the request", async () => {
+  const result = await resolvePublicPage(
+    "https://www.bilibili.com/video/BV17f2KBcEm7",
+    {
+      fetchImpl: async () => ({ ok: false, status: 412 }),
+      extractor: async () => ({
+        requested_formats: [
+          {
+            acodec: "none",
+            height: 1080,
+            url: "https://cdn.example/bilibili-video.m4s",
+            vcodec: "avc1",
+          },
+          {
+            acodec: "mp4a.40.2",
+            url: "https://cdn.example/bilibili-audio.m4s",
+            vcodec: "none",
+          },
+        ],
+        title: "Bilibili fallback",
+      }),
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.title, "Bilibili fallback");
+  assert.equal(
+    result.analysis.audioSourceUrl,
+    "https://cdn.example/bilibili-audio.m4s",
+  );
+  assert.equal(result.candidates[0], "https://cdn.example/bilibili-video.m4s");
+});

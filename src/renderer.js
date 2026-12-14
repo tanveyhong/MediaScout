@@ -824,7 +824,7 @@ window.mediaScout.onUpdateStatus((status) => {
 window.mediaScout.onNotice(({ message }) => showToast(message));
 clearPrivateDataButton.addEventListener("click", async () => {
   await window.mediaScout.clearPrivateData();
-  resultsList.replaceChildren();
+  resetCaptureShelf();
   showToast("Local private data cleared.");
 });
 acceptClipboardButton.addEventListener("click", async () => {
@@ -1009,16 +1009,10 @@ confirmRightsButton.addEventListener("click", async () => {
   pendingRightsDownload = null;
   rightsDialog.close();
   confirmRightsButton.disabled = false;
-  const result = await window.mediaScout.downloadMedia(
-    pending.media.url,
-    pending.media.analysis?.audioUrl || "",
-    pending.media.title || "",
-    pending.media.pageUrl || "",
-  );
-  if (!result.ok) pending.setDownloadState({ mode: "error" });
+  await requestDownload(pending.media, pending.setDownloadState);
 });
 
-clearButton.addEventListener("click", async () => {
+function resetCaptureShelf() {
   resultsList.replaceChildren();
   count = 0;
   videoCount = 0;
@@ -1027,8 +1021,12 @@ clearButton.addEventListener("click", async () => {
   capturedMedia.clear();
   capturedInstagramPosts.clear();
   downloadViews.clear();
-  await window.mediaScout.clearMedia();
   updateCount();
+}
+
+clearButton.addEventListener("click", async () => {
+  resetCaptureShelf();
+  await window.mediaScout.clearMedia();
 });
 
 forceRefreshButton.addEventListener("click", async () => {
@@ -1169,8 +1167,9 @@ window.mediaScout.onDownloadProgress((download) => {
   updateDownloadViews(download.url, { detail, mode: "downloading", percent });
 });
 window.mediaScout.onDownloadFinished((download) => {
+  const modes = { cancelled: "idle", completed: "saved" };
   updateDownloadViews(download.url, {
-    mode: download.state === "completed" ? "saved" : "error",
+    mode: modes[download.state] || "error",
     percent: download.state === "completed" ? 100 : 0,
   });
   showToast(

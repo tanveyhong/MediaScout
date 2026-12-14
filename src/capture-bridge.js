@@ -744,6 +744,15 @@ function startCaptureBridge(
   };
   server.isPaired = () => Boolean(pairedOrigin) || pairedByCode;
 
+  server.proxyMedia = (url, pageUrl, filename = "video.mp4") => {
+    const token = crypto.randomUUID();
+    mediaProxies.set(token, { createdAt: Date.now(), pageUrl, url });
+    return (
+      `http://127.0.0.1:${server.address().port}` +
+      `/media/${token}/${encodeURIComponent(filename)}`
+    );
+  };
+
   server.enqueueCommand = (command) => {
     commands.push(command);
     if (commands.length > 30) commands.splice(0, commands.length - 30);

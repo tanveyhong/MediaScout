@@ -220,7 +220,13 @@ async function resolvePublicPage(rawUrl, options = {}) {
   }
   const bilibiliMatch = new URL(pageUrl).pathname.match(BILIBILI_PATH);
   if (bilibiliMatch) {
-    return resolveBilibiliPage(pageUrl, bilibiliMatch[1], fetchImpl);
+    const resolved = await resolveBilibiliPage(
+      pageUrl,
+      bilibiliMatch[1],
+      fetchImpl,
+    );
+    if (resolved.ok) return resolved;
+    return resolveExtractorPage(pageUrl, options.extractor || ytDlpJson);
   }
   const response = await fetchImpl(pageUrl, {
     headers: {

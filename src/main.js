@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
@@ -25,6 +25,7 @@ const {
 const { AppData } = require("./app-data");
 const { configureUpdates } = require("./update-service");
 const { classifyMedia, parseHttpUrl } = require("./policy");
+const { ffmpegInput, refererFor, USER_AGENT } = require("./media-headers");
 const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
 const {
   createAnonymousDouyinSession,
@@ -90,6 +91,7 @@ const pendingDownloadMetadata = new Map();
 const detectedUrls = new Set();
 const detectedKeys = new Set();
 const detectedHlsUrls = new Set();
+const mediaReferers = new Map();
 const previewConversions = new Map();
 const ytDlpPath = unpackedBinaryPath(
   path.join(
@@ -209,6 +211,7 @@ function finishHistory({
   if (state === "completed" && outputPath && fs.existsSync(outputPath)) {
     try {
       const stats = fs.statSync(outputPath);
+      size = stats.size;
       const sampleSize = Math.min(stats.size, 256 * 1024);
       const handle = fs.openSync(outputPath, "r");
       const first = Buffer.alloc(sampleSize);
@@ -249,11 +252,19 @@ function finishHistory({
     state,
     title,
   });
-  appData?.log(state === "completed" ? "info" : "error", "download-finished", {
-    filename,
-    state,
-  });
-  if (preferences.nativeNotifications && Notification.isSupported()) {
+  appData?.log(
+    state === "interrupted" ? "error" : "info",
+    "download-finished",
+    {
+      filename,
+      state,
+    },
+  );
+  if (
+    state !== "cancelled" &&
+    preferences.nativeNotifications &&
+    Notification.isSupported()
+  ) {
     new Notification({
       body:
         state === "completed"
@@ -299,6 +310,14 @@ function downloadFilename(title = "", extension = ".mp4", pageUrl = "") {
   return `${safeTitle || "Media Scout media"}${extension}`;
 }
 
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  const total = Math.max(0, Math.round(seconds));
+  const minutes = Math.floor(total / 60);
+  const remaining = total % 60;
+  return `${minutes}:${String(remaining).padStart(2, "0")}`;
+}
+
 function downloadTask(descriptor) {
   if (descriptor.type === "youtube") {
     return () =>
@@ -326,15 +345,36 @@ function downloadTask(descriptor) {
         descriptor.subtitleUrl,
       );
   }
-  return () =>
-    new Promise((resolve) => {
-      pendingDownloadMetadata.set(descriptor.url, {
+  return async () => {
+    const requestUrl = await directRequestUrl(descriptor);
+    return new Promise((resolve) => {
+      pendingDownloadMetadata.set(requestUrl, {
         pageUrl: descriptor.pageUrl,
         title: descriptor.title,
+        url: descriptor.url,
       });
-      pendingDownloadResolvers.set(descriptor.url, resolve);
-      session.fromPartition(MEDIA_PARTITION).downloadURL(descriptor.url);
+      pendingDownloadResolvers.set(requestUrl, resolve);
+      session.fromPartition(MEDIA_PARTITION).downloadURL(requestUrl);
     });
+  };
+}
+
+// Chromium drops a Referer set on a download, so media that needs one is fetched
+// through the capture bridge's local proxy, which adds it.
+async function directRequestUrl({ pageUrl, url }) {
+  const referer = refererFor(pageUrl);
+  const target = new URL(url);
+  if (
+    !referer ||
+    !captureBridge ||
+    target.host === `127.0.0.1:${BRIDGE_PORT}`
+  ) {
+    return url;
+  }
+  if (!captureBridge.listening) {
+    await new Promise((resolve) => captureBridge.once("listening", resolve));
+  }
+  return captureBridge.proxyMedia(url, referer, path.basename(target.pathname));
 }
 
 function enqueueDownload(url, task, details = {}) {
@@ -450,7 +490,7 @@ function trackedSpawn(command, args, options) {
   activeChildren.add(child);
   child.once("close", (code) => {
     activeChildren.delete(child);
-    if (code && !appClosing) {
+    if (code && !appClosing && !child.cancelled) {
       const details = {
         command: path.basename(command),
         exitCode: code,
@@ -460,6 +500,28 @@ function trackedSpawn(command, args, options) {
     }
   });
   return child;
+}
+
+// yt-dlp runs as a parent and child process, so Windows needs the whole tree
+// stopped or the download carries on after Cancel.
+function cancelChild(child) {
+  child.cancelled = true;
+  if (process.platform !== "win32" || !child.pid) {
+    child.kill();
+    return;
+  }
+  execFile(
+    "taskkill",
+    ["/pid", String(child.pid), "/t", "/f"],
+    { windowsHide: true },
+    (error) => {
+      if (error) child.kill();
+    },
+  );
+}
+
+function finalState(child, state) {
+  return state !== "completed" && child.cancelled ? "cancelled" : state;
 }
 
 function cleanupTemporaryFiles() {
@@ -537,16 +599,15 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
   const filename = path.basename(outputPath);
   registerRecovery(temporaryPath, { pageUrl, sourceUrl: videoUrl, title });
   send("download:started", { filename, url: videoUrl });
+  const referer = refererFor(pageUrl, true);
   return new Promise((resolve) => {
     let settled = false;
     const child = trackedSpawn(
       ffmpegPath,
       [
         "-y",
-        "-i",
-        videoUrl,
-        "-i",
-        audioUrl,
+        ...ffmpegInput(videoUrl, referer),
+        ...ffmpegInput(audioUrl, referer),
         "-map",
         "0:v:0",
         "-map",
@@ -573,9 +634,10 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
       state: "progressing",
       url: videoUrl,
     });
-    const finish = (state) => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
+      const state = finalState(child, result);
       clearRecovery(temporaryPath);
       activeDownloadHandles.delete(videoUrl);
       send("download:finished", {
@@ -589,6 +651,7 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
       finishHistory({
         filename,
         outputPath,
+        pageUrl,
         sourceUrl: videoUrl,
         state,
         title,
@@ -647,6 +710,14 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       ffmpegPath,
       [
         "-y",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-user_agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+          "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+        "-referer",
+        pageUrl || url,
         ...flixCloudHeaders,
         "-i",
         url,
@@ -670,8 +741,51 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       { windowsHide: true },
     );
     let stderr = "";
+    let durationSeconds = 0;
+    let progressState = {};
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        const separator = line.indexOf("=");
+        if (separator < 1) continue;
+        progressState[line.slice(0, separator)] = line.slice(separator + 1);
+        if (progressState.progress !== "continue") continue;
+        const elapsedSeconds = Number(progressState.out_time_ms) / 1_000_000;
+        const percent = durationSeconds
+          ? Math.min(99.9, (elapsedSeconds / durationSeconds) * 100)
+          : 0;
+        const numericSpeed = Number.parseFloat(progressState.speed);
+        const speed = Number.isFinite(numericSpeed)
+          ? `${numericSpeed.toFixed(1)}x`
+          : "";
+        const eta =
+          numericSpeed > 0 && durationSeconds && elapsedSeconds > 0
+            ? formatDuration(
+                Math.max(0, (durationSeconds - elapsedSeconds) / numericSpeed),
+              )
+            : "";
+        send("download:progress", {
+          eta,
+          percent,
+          speed,
+          state: "progressing",
+          url,
+        });
+        progressState = {};
+      }
+    });
     child.stderr?.on("data", (chunk) => {
-      if (stderr.length < 8_000) stderr += chunk.toString();
+      const text = chunk.toString();
+      if (stderr.length < 8_000) stderr += text;
+      const duration = text.match(
+        /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/i,
+      );
+      if (duration) {
+        durationSeconds =
+          Number(duration[1]) * 3600 +
+          Number(duration[2]) * 60 +
+          Number(duration[3]);
+      }
     });
     activeDownloadHandles.set(url, child);
     send("download:progress", {
@@ -680,9 +794,10 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       state: "progressing",
       url,
     });
-    const finish = (state) => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
+      const state = finalState(child, result);
       clearRecovery(temporaryPath);
       activeDownloadHandles.delete(url);
       if (state === "completed")
@@ -709,11 +824,13 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
     });
     child.once("exit", (code) => {
       if (code !== 0 || !fs.existsSync(temporaryPath)) {
-        appData?.log("error", "hls-download-failed", {
-          pageUrl,
-          stderr: stderr.slice(-4_000),
-          url,
-        });
+        if (!child.cancelled) {
+          appData?.log("error", "hls-download-failed", {
+            pageUrl,
+            stderr: stderr.slice(-4_000),
+            url,
+          });
+        }
         fs.rmSync(temporaryPath, { force: true });
         finish("interrupted");
         return;
@@ -767,9 +884,10 @@ function downloadYouTubePage(pageUrl, title, sourceUrl) {
     );
     activeDownloadHandles.set(sourceUrl, child);
     emitExtractorProgress(child, sourceUrl);
-    const finish = (state) => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
+      const state = finalState(child, result);
       clearRecovery(temporaryPath);
       activeDownloadHandles.delete(sourceUrl);
       send("download:finished", {
@@ -851,9 +969,10 @@ async function downloadDouyinPage(pageUrl, title, sourceUrl) {
     );
     activeDownloadHandles.set(sourceUrl, child);
     emitExtractorProgress(child, sourceUrl);
-    const finish = (state) => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
+      const state = finalState(child, result);
       clearRecovery(temporaryPath);
       activeDownloadHandles.delete(sourceUrl);
       douyinSession.dispose();
@@ -914,8 +1033,12 @@ function transcodePreview(url, audioUrl = "") {
   }
   const conversion = new Promise((resolve) => {
     const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working`;
-    const inputArguments = ["-i", url];
-    if (audioUrl) inputArguments.push("-i", audioUrl);
+    const inputArguments = ffmpegInput(url, mediaReferers.get(url));
+    if (audioUrl) {
+      inputArguments.push(
+        ...ffmpegInput(audioUrl, mediaReferers.get(audioUrl)),
+      );
+    }
     const child = trackedSpawn(
       ffmpegPath,
       [
@@ -1015,6 +1138,16 @@ function addDetectedMedia(media) {
   if (detectedKeys.has(key)) return false;
   detectedKeys.add(key);
   detectedUrls.add(media.url);
+  const referer = refererFor(media.pageUrl, Boolean(media.analysis?.audioUrl));
+  if (referer) {
+    for (const url of [
+      media.url,
+      media.analysis?.audioUrl,
+      ...(media.variants || []).map((variant) => variant.url),
+    ]) {
+      if (url) mediaReferers.set(url, referer);
+    }
+  }
   if (
     media.extension === ".m3u8" ||
     ["application/vnd.apple.mpegurl", "application/x-mpegurl"].includes(
@@ -1119,9 +1252,26 @@ async function resolveAndCapture(rawUrl, source = "Public page resolver") {
 function configureMediaSession() {
   const mediaSession = session.fromPartition(MEDIA_PARTITION);
 
+  mediaSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    const referer = mediaReferers.get(details.url);
+    callback({
+      requestHeaders: referer
+        ? {
+            ...details.requestHeaders,
+            Referer: referer,
+            "User-Agent": USER_AGENT,
+          }
+        : details.requestHeaders,
+    });
+  });
+
   mediaSession.on("will-download", (_event, item) => {
-    const metadata = pendingDownloadMetadata.get(item.getURL()) || {};
-    activeDownloadHandles.set(item.getURL(), item);
+    // getURL() is the final address after redirects; the queue and the UI know
+    // the download by the one that was requested.
+    const startUrl = item.getURLChain()[0] || item.getURL();
+    const metadata = pendingDownloadMetadata.get(startUrl) || {};
+    const requestedUrl = metadata.url || startUrl;
+    activeDownloadHandles.set(requestedUrl, item);
     const itemExtension = path.extname(item.getFilename()) || ".mp4";
     item.setSavePath(
       availableDownloadPath(
@@ -1134,16 +1284,16 @@ function configureMediaSession() {
     );
     send("download:started", {
       filename: item.getFilename(),
-      url: item.getURL(),
+      url: requestedUrl,
     });
 
     item.once("done", (_downloadEvent, state) => {
-      activeDownloadHandles.delete(item.getURL());
-      pendingDownloadMetadata.delete(item.getURL());
-      pendingDownloadResolvers.get(item.getURL())?.({
+      activeDownloadHandles.delete(requestedUrl);
+      pendingDownloadMetadata.delete(startUrl);
+      pendingDownloadResolvers.get(startUrl)?.({
         ok: state === "completed",
       });
-      pendingDownloadResolvers.delete(item.getURL());
+      pendingDownloadResolvers.delete(startUrl);
       if (state === "completed") {
         completedDownloadPaths.add(path.resolve(item.getSavePath()));
       }
@@ -1152,7 +1302,7 @@ function configureMediaSession() {
         outputPath: item.getSavePath(),
         pageUrl: metadata.pageUrl,
         size: item.getReceivedBytes(),
-        sourceUrl: item.getURL(),
+        sourceUrl: requestedUrl,
         state,
         title: metadata.title,
       });
@@ -1160,7 +1310,7 @@ function configureMediaSession() {
         filename: item.getFilename(),
         path: item.getSavePath(),
         state,
-        url: item.getURL(),
+        url: requestedUrl,
       });
     });
 
@@ -1172,7 +1322,7 @@ function configureMediaSession() {
         receivedBytes,
         state,
         totalBytes,
-        url: item.getURL(),
+        url: requestedUrl,
       });
     });
   });
@@ -1704,7 +1854,7 @@ ipcMain.handle("media:cancel", (_event, url) => {
   const handle = activeDownloadHandles.get(parsed.href);
   if (!handle) return { ok: false, message: "Download is no longer active." };
   if (typeof handle.cancel === "function") handle.cancel();
-  else if (typeof handle.kill === "function") handle.kill();
+  else if (typeof handle.kill === "function") cancelChild(handle);
   return { ok: true };
 });
 
@@ -1765,6 +1915,7 @@ ipcMain.handle("media:clear", () => {
   detectedUrls.clear();
   detectedHlsUrls.clear();
   detectedKeys.clear();
+  mediaReferers.clear();
   return { ok: true };
 });
 
@@ -1939,6 +2090,7 @@ ipcMain.handle("privacy:clear-data", async () => {
   detectedUrls.clear();
   detectedHlsUrls.clear();
   detectedKeys.clear();
+  mediaReferers.clear();
   preferences = { ...DEFAULT_PREFERENCES };
   fs.rmSync(settingsPath(), { force: true });
   const previewDirectory = path.join(

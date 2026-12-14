@@ -41,3 +41,12 @@ test("accepts HLS playlists by extension or MIME type", () => {
   assert.equal(byMime.extension, ".m3u8");
   assert.equal(byMime.isHls, true);
 });
+
+test("accepts signed multi-variant HLS CDN URLs", () => {
+  const result = classifyMedia(
+    "https://vs42.userscontent.net/uls2/,572/1106/1149e97378ea78cc7737473d66024a97.mp4,572/1106/c8467d734cfffc8a70ad0219641cce1b.mp4,572/1106/6eacef99d5ef9ec532d7c347d937hd4b.mp4,.urlset/master.m3u8?seclink=token&sectime=1794647546",
+  );
+  assert.equal(result.allowed, true);
+  assert.equal(result.extension, ".m3u8");
+  assert.equal(result.isHls, true);
+});
