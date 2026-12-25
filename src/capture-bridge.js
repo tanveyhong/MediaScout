@@ -4,8 +4,10 @@ const http = require("node:http");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
+const { needsBoundedRanges } = require("./media-headers");
 const { classifyMedia, parseHttpUrl } = require("./policy");
 const { NOTHING_READ, READ_ONE_FRAME } = require("./media-check");
 const { resolvePublicPage } = require("./page-resolver");
@@ -19,6 +21,94 @@ const MAX_MEDIA_PROXIES = 5_000;
 const MAX_CAPTURE_PAYLOAD = 1024 * 1024;
 const PAIR_REQUEST_TTL_MS = 60 * 1000;
 const MAX_WRONG_CODES = 20;
+const RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
+const RANGE_CHUNK_ATTEMPTS = 3;
+
+async function fetchRange(url, headers, start, end, signal) {
+  let failure;
+  for (let attempt = 0; attempt < RANGE_CHUNK_ATTEMPTS; attempt += 1) {
+    try {
+      const upstream = await fetch(url, {
+        headers: { ...headers, Range: `bytes=${start}-${end}` },
+        signal,
+      });
+      const range = upstream.headers
+        .get("content-range")
+        ?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i);
+      if (upstream.status !== 206 || Number(range?.[1]) !== start) {
+        await upstream.body?.cancel();
+        return { status: upstream.status === 206 ? 502 : upstream.status };
+      }
+      const body = Buffer.from(await upstream.arrayBuffer());
+      if (body.length !== Number(range[2]) - start + 1) {
+        throw new Error("Upstream returned a short range.");
+      }
+      return {
+        body,
+        contentType: upstream.headers.get("content-type") || "",
+        status: 206,
+        total: Number(range[3]),
+      };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+// Serves the client one continuous response while only ever asking upstream
+// for bounded ranges.
+async function proxyInBoundedRanges(url, headers, request, response, signal) {
+  const asked = String(request.headers.range || "").match(
+    /^bytes=(\d+)-(\d*)$/i,
+  );
+  const start = asked ? Number(asked[1]) : 0;
+  const askedEnd = asked?.[2] ? Number(asked[2]) : Infinity;
+  const head = request.method === "HEAD";
+  const firstEnd = head
+    ? start
+    : Math.min(askedEnd, start + RANGE_CHUNK_BYTES - 1);
+  const first = await fetchRange(url, headers, start, firstEnd, signal);
+  if (first.status !== 206) {
+    json(response, first.status >= 400 ? first.status : 502, {
+      ok: false,
+      message: "Unable to stream resolved media.",
+    });
+    return;
+  }
+  const last = Math.min(askedEnd, first.total - 1);
+  response.writeHead(asked ? 206 : 200, {
+    "accept-ranges": "bytes",
+    "content-length": last - start + 1,
+    ...(asked
+      ? { "content-range": `bytes ${start}-${last}/${first.total}` }
+      : {}),
+    ...(first.contentType ? { "content-type": first.contentType } : {}),
+  });
+  if (head) {
+    response.end();
+    return;
+  }
+  async function* chunks() {
+    yield first.body;
+    for (let offset = start + first.body.length; offset <= last;) {
+      const chunk = await fetchRange(
+        url,
+        headers,
+        offset,
+        Math.min(last, offset + RANGE_CHUNK_BYTES - 1),
+        signal,
+      );
+      if (chunk.status !== 206) {
+        throw new Error(`Media range returned HTTP ${chunk.status}.`);
+      }
+      yield chunk.body;
+      offset += chunk.body.length;
+    }
+  }
+  await pipeline(Readable.from(chunks(), { objectMode: false }), response);
+}
 
 function isAllowedOrigin(origin) {
   return ALLOWED_EXTENSION_ORIGINS.test(String(origin || ""));
@@ -382,6 +472,25 @@ function startCaptureBridge(
       response.once("close", () => {
         if (!response.writableEnded) controller.abort();
       });
+      if (needsBoundedRanges(proxy.pageUrl)) {
+        proxyInBoundedRanges(
+          proxy.url,
+          headers,
+          request,
+          response,
+          controller.signal,
+        ).catch(() => {
+          if (!response.headersSent) {
+            json(response, 502, {
+              ok: false,
+              message: "Unable to stream resolved media.",
+            });
+          } else {
+            response.destroy();
+          }
+        });
+        return;
+      }
       fetch(proxy.url, {
         headers,
         method: request.method,

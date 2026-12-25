@@ -506,10 +506,13 @@ async function resolveExtractorPage(pageUrl, extractor) {
       candidates: [video.url],
       ok: true,
       pageUrl,
-      thumbnail:
+      // The renderer only loads https images, and Bilibili reports http.
+      thumbnail: String(
         info.thumbnail ||
-        [...(info.thumbnails || [])].reverse().find((item) => item?.url)?.url ||
-        "",
+          [...(info.thumbnails || [])].reverse().find((item) => item?.url)
+            ?.url ||
+          "",
+      ).replace(/^http:\/\//i, "https://"),
       title: info.title || "",
       variants: [
         {

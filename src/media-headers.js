@@ -9,6 +9,13 @@ const USER_AGENT =
 // Sites whose media servers can refuse a request that lacks the page Referer.
 const REFERER_HOSTS = /(?:^|\.)(?:bilibili|douyin|instagram|youtube)\.com$/i;
 
+// Bilibili's CDN answers 403 to a request with no Range or an open-ended one
+// (`bytes=0-`, which is what ffmpeg and Chromium send).
+function needsBoundedRanges(pageUrl) {
+  const page = parseHttpUrl(pageUrl);
+  return Boolean(page) && /(?:^|\.)bilibili\.com$/i.test(page.hostname);
+}
+
 function refererFor(pageUrl, hasSeparateAudio = false) {
   const page = parseHttpUrl(pageUrl);
   if (!page) return "";
@@ -23,4 +30,4 @@ function ffmpegInput(url, referer = "") {
   ];
 }
 
-module.exports = { ffmpegInput, refererFor, USER_AGENT };
+module.exports = { ffmpegInput, needsBoundedRanges, refererFor, USER_AGENT };
