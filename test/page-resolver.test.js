@@ -348,3 +348,18 @@ test("falls back to the extractor when Bilibili API blocks the request", async (
   );
   assert.equal(result.candidates[0], "https://cdn.example/bilibili-video.m4s");
 });
+
+test("serves the extractor thumbnail over https", async () => {
+  const result = await resolvePublicPage(
+    "https://www.bilibili.com/video/BV1GimUzfEyA/",
+    {
+      fetchImpl: async () => new Response("", { status: 412 }),
+      extractor: async () => ({
+        thumbnail: "http://i2.hdslb.com/bfs/archive/cover.jpg",
+        url: "https://cdn.example/video.mp4",
+        vcodec: "avc1.640033",
+      }),
+    },
+  );
+  assert.equal(result.thumbnail, "https://i2.hdslb.com/bfs/archive/cover.jpg");
+});

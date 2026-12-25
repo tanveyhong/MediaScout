@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { execFile, spawn } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
@@ -23,9 +23,25 @@ const {
   Tray,
 } = require("electron");
 const { AppData } = require("./app-data");
+const { cancelChild, cancelChildrenNow } = require("./child-tree");
+const { BatteryPause, resumeWhenInterrupted } = require("./download-item");
+const {
+  PROGRESS_ARGUMENTS,
+  watchFfmpegProgress,
+} = require("./ffmpeg-progress");
+const {
+  isWorkingFile,
+  removeWorkingFiles,
+  removeWorkingFilesNow,
+} = require("./working-files");
 const { configureUpdates } = require("./update-service");
 const { classifyMedia, parseHttpUrl } = require("./policy");
-const { ffmpegInput, refererFor, USER_AGENT } = require("./media-headers");
+const {
+  ffmpegInput,
+  needsBoundedRanges,
+  refererFor,
+  USER_AGENT,
+} = require("./media-headers");
 const { hasMediaData } = require("./media-check");
 const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
 const {
@@ -84,6 +100,7 @@ const recoverableFiles = [];
 const completedDownloadPaths = new Set();
 const activeChildren = new Set();
 const activeDownloadHandles = new Map();
+const batteryPause = new BatteryPause();
 const activeQueueJobs = new Map();
 const pendingDownloadResolvers = new Map();
 const downloadQueue = [];
@@ -332,14 +349,6 @@ function downloadFilename(title = "", extension = ".mp4", pageUrl = "") {
   return `${safeTitle || "Media Scout media"}${extension}`;
 }
 
-function formatDuration(seconds) {
-  if (!Number.isFinite(seconds)) return "";
-  const total = Math.max(0, Math.round(seconds));
-  const minutes = Math.floor(total / 60);
-  const remaining = total % 60;
-  return `${minutes}:${String(remaining).padStart(2, "0")}`;
-}
-
 function downloadTask(descriptor) {
   if (descriptor.type === "youtube") {
     return () =>
@@ -399,7 +408,29 @@ async function directRequestUrl({ pageUrl, url }) {
   return captureBridge.proxyMedia(url, referer, path.basename(target.pathname));
 }
 
+async function ffmpegSourceUrl(url, referer) {
+  return needsBoundedRanges(referer)
+    ? directRequestUrl({ pageUrl: referer, url })
+    : url;
+}
+
 function enqueueDownload(url, task, details = {}) {
+  // Downloads are tracked by URL, so a second one would orphan the first.
+  const isSameUrl = (job) => job.url === url;
+  const queuedIndex = downloadQueue.findIndex(isSameUrl);
+  const existing =
+    downloadQueue[queuedIndex] || [...activeQueueJobs.values()].find(isSameUrl);
+  if (existing) {
+    if (queuedIndex >= 0) {
+      send("download:queued", {
+        id: existing.id,
+        position: queuedIndex + 1,
+        url,
+      });
+    }
+    send("app:notice", { message: "This file is already being downloaded." });
+    return { jobId: existing.id, ok: true, queued: true };
+  }
   const job = {
     descriptor: details.descriptor,
     id: crypto.randomUUID(),
@@ -509,6 +540,9 @@ function youtubeFormat() {
 
 function trackedSpawn(command, args, options) {
   const child = spawn(command, args, options);
+  // A child stalls once a pipe that nobody reads fills up.
+  child.stdout?.resume();
+  child.stderr?.resume();
   activeChildren.add(child);
   child.once("close", (code) => {
     activeChildren.delete(child);
@@ -524,24 +558,6 @@ function trackedSpawn(command, args, options) {
   return child;
 }
 
-// yt-dlp runs as a parent and child process, so Windows needs the whole tree
-// stopped or the download carries on after Cancel.
-function cancelChild(child) {
-  child.cancelled = true;
-  if (process.platform !== "win32" || !child.pid) {
-    child.kill();
-    return;
-  }
-  execFile(
-    "taskkill",
-    ["/pid", String(child.pid), "/t", "/f"],
-    { windowsHide: true },
-    (error) => {
-      if (error) child.kill();
-    },
-  );
-}
-
 function finalState(child, state) {
   return state !== "completed" && child.cancelled ? "cancelled" : state;
 }
@@ -552,17 +568,17 @@ function cleanupTemporaryFiles() {
     {
       directory: app.getPath("temp"),
       maxAge: 24 * 60 * 60 * 1000,
-      pattern: /\.working(?:\.(?:mp3|mp4))?$/,
+      matches: (name) => /\.working(?:\.(?:mp3|mp4))?$/.test(name),
     },
     {
       directory: downloadDirectory,
       maxAge: 7 * 24 * 60 * 60 * 1000,
-      pattern: /\.working(?:\.(?:mp3|mp4))?$/,
+      matches: isWorkingFile,
     },
     {
       directory: path.join(app.getPath("temp"), "media-scout-previews"),
       maxAge: 7 * 24 * 60 * 60 * 1000,
-      pattern: /\.mp4$/,
+      matches: (name) => /\.mp4$/.test(name) || isWorkingFile(name),
     },
   ];
   for (const target of targets) {
@@ -570,7 +586,7 @@ function cleanupTemporaryFiles() {
     for (const entry of fs.readdirSync(target.directory, {
       withFileTypes: true,
     })) {
-      if (!entry.isFile() || !target.pattern.test(entry.name)) continue;
+      if (!entry.isFile() || !target.matches(entry.name)) continue;
       const filePath = path.join(target.directory, entry.name);
       try {
         const stats = fs.statSync(filePath);
@@ -613,7 +629,17 @@ function clearRecovery(temporaryPath) {
   fs.rmSync(`${temporaryPath}.json`, { force: true });
 }
 
-function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
+async function mergeMediaDownload(
+  videoUrl,
+  audioUrl,
+  title = "",
+  pageUrl = "",
+) {
+  const referer = refererFor(pageUrl, true);
+  const [videoSource, audioSource] = await Promise.all([
+    ffmpegSourceUrl(videoUrl, referer),
+    ffmpegSourceUrl(audioUrl, referer),
+  ]);
   const outputPath = availableDownloadPath(
     downloadFilename(title, ".mp4", pageUrl),
   );
@@ -621,15 +647,15 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
   const filename = path.basename(outputPath);
   registerRecovery(temporaryPath, { pageUrl, sourceUrl: videoUrl, title });
   send("download:started", { filename, url: videoUrl });
-  const referer = refererFor(pageUrl, true);
   return new Promise((resolve) => {
     let settled = false;
     const child = trackedSpawn(
       ffmpegPath,
       [
         "-y",
-        ...ffmpegInput(videoUrl, referer),
-        ...ffmpegInput(audioUrl, referer),
+        ...PROGRESS_ARGUMENTS,
+        ...ffmpegInput(videoSource, referer),
+        ...ffmpegInput(audioSource, referer),
         "-map",
         "0:v:0",
         "-map",
@@ -649,6 +675,7 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
       ],
       { windowsHide: true },
     );
+    child.temporaryPath = temporaryPath;
     activeDownloadHandles.set(videoUrl, child);
     send("download:progress", {
       percent: 0,
@@ -656,6 +683,13 @@ function mergeMediaDownload(videoUrl, audioUrl, title = "", pageUrl = "") {
       state: "progressing",
       url: videoUrl,
     });
+    watchFfmpegProgress(child, (progress) =>
+      send("download:progress", {
+        ...progress,
+        state: "progressing",
+        url: videoUrl,
+      }),
+    );
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -737,9 +771,7 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       ffmpegPath,
       [
         "-y",
-        "-progress",
-        "pipe:1",
-        "-nostats",
+        ...PROGRESS_ARGUMENTS,
         "-user_agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
           "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
@@ -768,52 +800,13 @@ function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
       { windowsHide: true },
     );
     let stderr = "";
-    let durationSeconds = 0;
-    let progressState = {};
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk) => {
-      for (const line of chunk.split(/\r?\n/)) {
-        const separator = line.indexOf("=");
-        if (separator < 1) continue;
-        progressState[line.slice(0, separator)] = line.slice(separator + 1);
-        if (progressState.progress !== "continue") continue;
-        const elapsedSeconds = Number(progressState.out_time_ms) / 1_000_000;
-        const percent = durationSeconds
-          ? Math.min(99.9, (elapsedSeconds / durationSeconds) * 100)
-          : 0;
-        const numericSpeed = Number.parseFloat(progressState.speed);
-        const speed = Number.isFinite(numericSpeed)
-          ? `${numericSpeed.toFixed(1)}x`
-          : "";
-        const eta =
-          numericSpeed > 0 && durationSeconds && elapsedSeconds > 0
-            ? formatDuration(
-                Math.max(0, (durationSeconds - elapsedSeconds) / numericSpeed),
-              )
-            : "";
-        send("download:progress", {
-          eta,
-          percent,
-          speed,
-          state: "progressing",
-          url,
-        });
-        progressState = {};
-      }
-    });
     child.stderr?.on("data", (chunk) => {
-      const text = chunk.toString();
-      if (stderr.length < 8_000) stderr += text;
-      const duration = text.match(
-        /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/i,
-      );
-      if (duration) {
-        durationSeconds =
-          Number(duration[1]) * 3600 +
-          Number(duration[2]) * 60 +
-          Number(duration[3]);
-      }
+      if (stderr.length < 8_000) stderr += chunk;
     });
+    watchFfmpegProgress(child, (progress) =>
+      send("download:progress", { ...progress, state: "progressing", url }),
+    );
+    child.temporaryPath = temporaryPath;
     activeDownloadHandles.set(url, child);
     send("download:progress", {
       percent: 0,
@@ -913,6 +906,7 @@ function downloadYouTubePage(pageUrl, title, sourceUrl) {
       ],
       { windowsHide: true },
     );
+    child.temporaryPath = temporaryPath;
     activeDownloadHandles.set(sourceUrl, child);
     emitExtractorProgress(child, sourceUrl);
     const finish = (result) => {
@@ -942,8 +936,7 @@ function downloadYouTubePage(pageUrl, title, sourceUrl) {
     child.once("error", () => finish("interrupted"));
     child.once("exit", (code) => {
       if (code !== 0 || !fs.existsSync(temporaryPath)) {
-        if (fs.existsSync(temporaryPath))
-          fs.rmSync(temporaryPath, { force: true });
+        removeWorkingFiles(temporaryPath);
         finish("interrupted");
         return;
       }
@@ -998,6 +991,7 @@ async function downloadDouyinPage(pageUrl, title, sourceUrl) {
       ],
       { windowsHide: true },
     );
+    child.temporaryPath = temporaryPath;
     activeDownloadHandles.set(sourceUrl, child);
     emitExtractorProgress(child, sourceUrl);
     const finish = (result) => {
@@ -1028,7 +1022,7 @@ async function downloadDouyinPage(pageUrl, title, sourceUrl) {
     child.once("error", () => finish("interrupted"));
     child.once("exit", (code) => {
       if (code !== 0 || !fs.existsSync(temporaryPath)) {
-        fs.rmSync(temporaryPath, { force: true });
+        removeWorkingFiles(temporaryPath);
         finish("interrupted");
         return;
       }
@@ -1062,14 +1056,18 @@ function transcodePreview(url, audioUrl = "") {
   if (previewConversions.has(outputPath)) {
     return previewConversions.get(outputPath);
   }
-  const conversion = new Promise((resolve) => {
+  const sources = Promise.all(
+    [url, audioUrl]
+      .filter(Boolean)
+      .map((source) => ffmpegSourceUrl(source, mediaReferers.get(source))),
+  );
+  const run = (resolve, resolvedSources) => {
     const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working`;
-    const inputArguments = ffmpegInput(url, mediaReferers.get(url));
-    if (audioUrl) {
-      inputArguments.push(
-        ...ffmpegInput(audioUrl, mediaReferers.get(audioUrl)),
+    const inputArguments = [url, audioUrl]
+      .filter(Boolean)
+      .flatMap((source, index) =>
+        ffmpegInput(resolvedSources[index], mediaReferers.get(source)),
       );
-    }
     const child = trackedSpawn(
       ffmpegPath,
       [
@@ -1136,7 +1134,11 @@ function transcodePreview(url, audioUrl = "") {
         message: "This Douyin video could not be converted for preview.",
       });
     });
-  });
+  };
+  const conversion = sources.then(
+    (resolvedSources) =>
+      new Promise((resolve) => run(resolve, resolvedSources)),
+  );
   previewConversions.set(outputPath, conversion);
   conversion.finally(() => previewConversions.delete(outputPath));
   return conversion;
@@ -1303,6 +1305,7 @@ function configureMediaSession() {
     const metadata = pendingDownloadMetadata.get(startUrl) || {};
     const requestedUrl = metadata.url || startUrl;
     activeDownloadHandles.set(requestedUrl, item);
+    const reportedState = resumeWhenInterrupted(item);
     const itemExtension = path.extname(item.getFilename()) || ".mp4";
     item.setSavePath(
       availableDownloadPath(
@@ -1318,7 +1321,8 @@ function configureMediaSession() {
       url: requestedUrl,
     });
 
-    item.once("done", (_downloadEvent, state) => {
+    item.once("done", (_downloadEvent, doneState) => {
+      const state = reportedState(doneState);
       activeDownloadHandles.delete(requestedUrl);
       pendingDownloadMetadata.delete(startUrl);
       pendingDownloadResolvers.get(startUrl)?.({
@@ -1346,10 +1350,16 @@ function configureMediaSession() {
     });
 
     item.on("updated", (_downloadEvent, state) => {
+      // Giving up on a download reports one last update after it is done.
+      if (activeDownloadHandles.get(requestedUrl) !== item) return;
       const totalBytes = item.getTotalBytes();
       const receivedBytes = item.getReceivedBytes();
       send("download:progress", {
         filename: item.getFilename(),
+        phase:
+          state === "interrupted"
+            ? "Connection lost. Reconnecting…"
+            : undefined,
         receivedBytes,
         state,
         totalBytes,
@@ -1565,14 +1575,11 @@ app.whenReady().then(() => {
   powerMonitor.on("on-battery", () => {
     runningOnBattery = true;
     if (!preferences.pauseOnBattery) return;
-    for (const handle of activeDownloadHandles.values()) {
-      if (typeof handle.pause === "function" && !handle.isPaused?.()) {
-        handle.pause();
-      }
-    }
+    batteryPause.pause(activeDownloadHandles.values());
   });
   powerMonitor.on("on-ac", () => {
     runningOnBattery = false;
+    batteryPause.resume(activeDownloadHandles.values());
     pumpDownloadQueue();
   });
   app.setLoginItemSettings({ openAtLogin: preferences.openAtLogin === true });
@@ -1608,7 +1615,11 @@ app.on("before-quit", () => {
   clearTimeout(captureBridgeRetryTimer);
   clearInterval(clipboardTimer);
   if (captureBridge) captureBridge.shutdown();
-  for (const child of activeChildren) child.kill();
+  cancelChildrenNow(activeChildren);
+  // The saved queue starts these again, so what they wrote is of no more use.
+  for (const { temporaryPath } of activeChildren) {
+    if (temporaryPath) removeWorkingFilesNow(temporaryPath);
+  }
   tray?.destroy();
 });
 
@@ -1649,6 +1660,9 @@ ipcMain.handle("settings:update-preferences", (_event, nextPreferences) => {
   };
   app.setLoginItemSettings({ openAtLogin: preferences.openAtLogin === true });
   saveSettings();
+  if (!preferences.pauseOnBattery) {
+    batteryPause.resume(activeDownloadHandles.values());
+  }
   pumpDownloadQueue();
   return { ok: true, preferences };
 });
@@ -1922,6 +1936,7 @@ ipcMain.handle("media:toggle-pause", (_event, url) => {
       message: "Pause is unavailable while media is being merged or converted.",
     };
   }
+  batteryPause.forget(handle);
   if (handle.isPaused()) {
     handle.resume();
     return { ok: true, paused: false };
@@ -2065,6 +2080,7 @@ ipcMain.handle("downloads:reorder", (_event, jobId, direction) => {
 ipcMain.handle("downloads:pause-all", () => {
   let paused = 0;
   for (const handle of activeDownloadHandles.values()) {
+    batteryPause.forget(handle);
     if (typeof handle.pause === "function" && !handle.isPaused?.()) {
       handle.pause();
       paused += 1;

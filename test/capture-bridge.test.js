@@ -434,3 +434,56 @@ test("stops accepting the old code after repeated wrong guesses", async () => {
     assert.equal((await status("123456")).paired, false);
   });
 });
+
+test("fetches Bilibili media in bounded ranges behind open-ended requests", async (t) => {
+  const media = Buffer.alloc(9 * 1024 * 1024 + 123);
+  for (let index = 0; index < media.length; index += 1) media[index] = index;
+  const realFetch = globalThis.fetch;
+  const ranges = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (!String(input).startsWith("https://cdn.example/")) {
+      return realFetch(input, init);
+    }
+    ranges.push(init.headers.Range);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range || "");
+    if (!match) return new Response("Forbidden", { status: 403 });
+    const start = Number(match[1]);
+    const end = Math.min(Number(match[2]), media.length - 1);
+    return new Response(media.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        "content-range": `bytes ${start}-${end}/${media.length}`,
+        "content-type": "video/mp4",
+      },
+    });
+  });
+  const server = startCaptureBridge(() => {}, 0);
+  t.after(() => server.shutdown());
+  await once(server, "listening");
+  const url = server.proxyMedia(
+    "https://cdn.example/video.m4s",
+    "https://www.bilibili.com/video/BV1GimUzfEyA/",
+  );
+
+  const whole = await realFetch(url);
+  assert.equal(whole.status, 200);
+  assert.deepEqual(Buffer.from(await whole.arrayBuffer()), media);
+
+  const open = await realFetch(url, { headers: { Range: "bytes=1000-" } });
+  assert.equal(open.status, 206);
+  assert.equal(
+    open.headers.get("content-range"),
+    `bytes 1000-${media.length - 1}/${media.length}`,
+  );
+  assert.deepEqual(Buffer.from(await open.arrayBuffer()), media.subarray(1000));
+
+  const bounded = await realFetch(url, { headers: { Range: "bytes=5-14" } });
+  assert.equal(bounded.status, 206);
+  assert.deepEqual(
+    Buffer.from(await bounded.arrayBuffer()),
+    media.subarray(5, 15),
+  );
+
+  assert.ok(ranges.length > 3);
+  assert.ok(ranges.every((range) => /^bytes=\d+-\d+$/.test(range)));
+});
