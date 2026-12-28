@@ -33,34 +33,74 @@ jobs:
       - run: pnpm verify
       - run: pnpm format:check
       - run: pnpm audit --prod
+      # Signing is optional: a .pfx certificate (WINDOWS_CERTIFICATE secrets) or
+      # Azure Trusted Signing (AZURE_* secrets and variables). Without either,
+      # the installer is built unsigned.
       - name: Validate signing configuration
         shell: pwsh
         env:
           CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE }}
           CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERTIFICATE_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          AZURE_PUBLISHER_NAME: ${{ vars.AZURE_PUBLISHER_NAME }}
         run: |
           if ([bool]$env:CSC_LINK -xor [bool]$env:CSC_KEY_PASSWORD) {
-            throw "Configure both Windows signing secrets or neither."
+            throw "Configure both Windows certificate secrets or neither."
           }
-      - name: Build signed installer when certificate secrets are configured
-        env:
-          CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE }}
-          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: pnpm release:ci
-      - run: pnpm pack:extension
-      - name: Verify Authenticode signature when configured
+          $azure = @(
+            $env:AZURE_TENANT_ID, $env:AZURE_CLIENT_ID, $env:AZURE_CLIENT_SECRET,
+            $env:AZURE_SIGNING_ENDPOINT, $env:AZURE_SIGNING_ACCOUNT,
+            $env:AZURE_CERTIFICATE_PROFILE, $env:AZURE_PUBLISHER_NAME
+          )
+          $azureSet = @($azure | Where-Object { $_ }).Count
+          if ($azureSet -and $azureSet -ne $azure.Count) {
+            throw "Configure every Azure Trusted Signing secret and variable, or none."
+          }
+          if ($azureSet -and $env:CSC_LINK) {
+            throw "Configure one way of signing, not both."
+          }
+          $signed = [bool]$env:CSC_LINK -or [bool]$azureSet
+          "SIGNED=$signed" >> $env:GITHUB_ENV
+          "AZURE_SIGNING=$([bool]$azureSet)" >> $env:GITHUB_ENV
+      - name: Build the installer, signed when signing is configured
         shell: pwsh
         env:
           CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERTIFICATE_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          AZURE_PUBLISHER_NAME: ${{ vars.AZURE_PUBLISHER_NAME }}
         run: |
-          if ($env:CSC_LINK) {
-            $installer = Get-ChildItem dist -Filter "*.exe" |
-              Where-Object Name -NotLike "*uninstaller*" |
-              Select-Object -First 1
-            $signature = Get-AuthenticodeSignature $installer.FullName
-            if ($signature.Status -ne "Valid") {
-              throw "Installer signature status is $($signature.Status)."
-            }
+          if ($env:AZURE_SIGNING -eq "True") {
+            pnpm release:ci `
+              "-c.win.azureSignOptions.endpoint=$env:AZURE_SIGNING_ENDPOINT" `
+              "-c.win.azureSignOptions.codeSigningAccountName=$env:AZURE_SIGNING_ACCOUNT" `
+              "-c.win.azureSignOptions.certificateProfileName=$env:AZURE_CERTIFICATE_PROFILE" `
+              "-c.win.azureSignOptions.publisherName=$env:AZURE_PUBLISHER_NAME"
+          } else {
+            pnpm release:ci
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - run: pnpm pack:extension
+      - name: Verify the Authenticode signature when signing is configured
+        if: env.SIGNED == 'True'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem dist -Filter "*.exe" |
+            Where-Object Name -NotLike "*uninstaller*" |
+            Select-Object -First 1
+          $signature = Get-AuthenticodeSignature $installer.FullName
+          if ($signature.Status -ne "Valid") {
+            throw "Installer signature status is $($signature.Status)."
           }
       - name: Generate SHA-256 checksums
         shell: pwsh

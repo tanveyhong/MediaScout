@@ -91,6 +91,8 @@ function progressDetail(download) {
           (download.totalBytes - download.receivedBytes) / bytesPerSecond,
         )
       : 0;
+  // Nothing arrived between the two samples, so there is no speed to show.
+  if (bytesPerSecond <= 0) return "";
   return `${formatBytes(bytesPerSecond)}/s${etaSeconds ? ` · ETA ${etaSeconds}s` : ""}`;
 }
 

@@ -70,6 +70,7 @@ module.exports = [
         innerWidth: "readonly",
         location: "readonly",
         MutationObserver: "readonly",
+        navigator: "readonly",
         performance: "readonly",
         setInterval: "readonly",
         setTimeout: "readonly",

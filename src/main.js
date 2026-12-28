@@ -2,7 +2,6 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const crypto = require("node:crypto");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
 const {
@@ -21,32 +20,29 @@ const {
   Tray,
 } = require("electron");
 const { AppData } = require("./app-data");
+const { createBrowserDownloads } = require("./browser-downloads");
+const { supportedLinksIn, watchClipboard } = require("./clipboard-links");
+const { createDownloadFinisher } = require("./download-history");
 const { ChildProcesses } = require("./child-tree");
 const { DetectedMedia, mediaFromResolved } = require("./detected-media");
-const { BatteryPause, resumeWhenInterrupted } = require("./download-item");
+const { BatteryPause } = require("./download-item");
 const { DownloadQueue } = require("./download-queue");
 const { createDownloadRunner } = require("./download-runner");
 const { createDownloader } = require("./downloader");
-const { directFailureReason, failureReason } = require("./failure-reason");
 const { linksOf, withFreshLinks } = require("./fresh-links");
 const { registerIpcHandlers } = require("./ipc");
 const { listPlaylist, normalizePlaylistUrl } = require("./playlists");
-const { availablePath } = require("./filenames");
 const { createMediaSource } = require("./media-source");
 const { createPreviews } = require("./previews");
 const { takeScreenshotIfAsked } = require("./screenshot-mode");
 const { Settings } = require("./settings");
-const {
-  cleanUpTemporaryFiles,
-  fileFingerprint,
-  UNFINISHED,
-} = require("./temporary-files");
+const { cleanUpTemporaryFiles, UNFINISHED } = require("./temporary-files");
 const { isWorkingFile, removeWorkingFilesNow } = require("./working-files");
 const { BUNDLED_YT_DLP_PATH } = require("./yt-dlp");
 const { YtDlpUpdater } = require("./yt-dlp-updater");
 const { configureUpdates } = require("./update-service");
-const { refererFor, USER_AGENT } = require("./media-headers");
-const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
+const { refererFor } = require("./media-headers");
+const { resolvePublicPage } = require("./page-resolver");
 const { DEFAULT_BRIDGE_PORT, startCaptureBridge } = require("./capture-bridge");
 const { bundledExtensionVersion } = require("./versions");
 
@@ -72,9 +68,9 @@ let captureBridge;
 let captureBridgeRetryTimer;
 let appClosing = false;
 let appData;
-let clipboardTimer;
+let stopWatchingClipboard;
+let browserDownloads;
 let updater;
-let lastClipboardText = "";
 let lastResolverError = "";
 const recoverableFiles = [];
 const completedDownloadPaths = new Set();
@@ -84,9 +80,7 @@ const children = new ChildProcesses((details) => {
 });
 const activeDownloadHandles = new Map();
 const batteryPause = new BatteryPause();
-const pendingDownloadResolvers = new Map();
 let runningOnBattery = false;
-const pendingDownloadMetadata = new Map();
 const detected = new DetectedMedia();
 let downloadQueue;
 let ytDlpUpdater;
@@ -104,6 +98,15 @@ const downloader = createDownloader({
   mediaSource,
   send,
   spawnChild: (...args) => children.spawn(...args),
+});
+const finishDownload = createDownloadFinisher({
+  appData: () => appData,
+  completedPaths: completedDownloadPaths,
+  notify: (notice) => {
+    if (Notification.isSupported()) new Notification(notice).show();
+  },
+  preferences: () => settings.preferences,
+  send,
 });
 const runDownload = createDownloadRunner({
   attempt: attemptDownload,
@@ -142,6 +145,11 @@ if (!isFirstInstance) app.exit(0);
 app.on("second-instance", () => {
   if (app.isReady()) showMainWindow();
 });
+// The browser companion opens media-scout://open to start the app. Opening it
+// again only shows the window, through second-instance above.
+if (isFirstInstance && app.isPackaged) {
+  app.setAsDefaultProtocolClient("media-scout");
+}
 
 function loadAppIcon() {
   const icon = nativeImage.createFromPath(APP_ICON_PATH);
@@ -167,65 +175,6 @@ function send(channel, payload) {
   }
 }
 
-function finishDownload(
-  descriptor,
-  { filename = "", outputPath = "", reason, state },
-) {
-  const { pageUrl = "", title = "", url } = descriptor;
-  const completed = state === "completed";
-  let size = 0;
-  let fingerprint = "";
-  if (completed) completedDownloadPaths.add(path.resolve(outputPath));
-  if (completed && outputPath && fs.existsSync(outputPath)) {
-    size = fs.statSync(outputPath).size;
-    fingerprint = fileFingerprint(outputPath);
-    if (fingerprint && appData?.hasFingerprint(fingerprint)) {
-      send("app:notice", {
-        message: "This file matches a previously completed download.",
-      });
-    }
-  }
-  appData?.addHistory({
-    completedAt: new Date().toISOString(),
-    filename,
-    fingerprint,
-    id: crypto.randomUUID(),
-    pageUrl,
-    path: completed ? outputPath : "",
-    reason: reason?.message || "",
-    // What "Try again" needs.
-    request: completed ? undefined : descriptor,
-    size,
-    sourceUrl: linksOf(descriptor).url,
-    state,
-    title,
-  });
-  send("download:finished", {
-    filename,
-    path: completed ? outputPath : "",
-    reason: reason?.message || "",
-    state,
-    url,
-  });
-  appData?.log(
-    state === "interrupted" ? "error" : "info",
-    "download-finished",
-    { filename, reason: reason?.code, state },
-  );
-  if (
-    state !== "cancelled" &&
-    settings.preferences.nativeNotifications &&
-    Notification.isSupported()
-  ) {
-    new Notification({
-      body: completed
-        ? `${filename} was saved successfully.`
-        : `${filename || title || "A file"}: ${reason?.message}`,
-      title: completed ? "Download complete" : "Download failed",
-    }).show();
-  }
-}
-
 // yt-dlp and ffmpeg save some downloads; the browser saves the rest.
 async function attemptDownload(descriptor) {
   const started = downloader.save(descriptor);
@@ -235,11 +184,7 @@ async function attemptDownload(descriptor) {
     refererFor(descriptor.pageUrl),
     { byBrowser: true },
   );
-  return new Promise((resolve) => {
-    pendingDownloadMetadata.set(requestUrl, descriptor);
-    pendingDownloadResolvers.set(requestUrl, resolve);
-    session.fromPartition(MEDIA_PARTITION).downloadURL(requestUrl);
-  });
+  return browserDownloads.save(requestUrl, descriptor);
 }
 
 function createDownloadQueue() {
@@ -318,88 +263,6 @@ async function captureMedia(rawUrl, source = "Public page resolver") {
     addDetectedMedia,
   ).length;
   return { added, ok: true };
-}
-
-function configureMediaSession() {
-  const mediaSession = session.fromPartition(MEDIA_PARTITION);
-
-  mediaSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    const referer = detected.refererOf(details.url);
-    callback({
-      requestHeaders: referer
-        ? {
-            ...details.requestHeaders,
-            Referer: referer,
-            "User-Agent": USER_AGENT,
-          }
-        : details.requestHeaders,
-    });
-  });
-
-  mediaSession.on("will-download", (_event, item) => {
-    // getURL() is the final address after redirects; the queue and the UI know
-    // the download by the one that was requested.
-    const startUrl = item.getURLChain()[0] || item.getURL();
-    const metadata = pendingDownloadMetadata.get(startUrl) || {};
-    const requestedUrl = metadata.url || startUrl;
-    activeDownloadHandles.set(requestedUrl, item);
-    const reportedState = resumeWhenInterrupted(item);
-    const itemExtension = path.extname(item.getFilename()) || ".mp4";
-    const savePath = availablePath(
-      settings.downloadDirectory,
-      downloader.filenameFor(
-        {
-          pageUrl: metadata.pageUrl,
-          title: metadata.title || path.parse(item.getFilename()).name,
-        },
-        itemExtension,
-      ),
-    );
-    const filename = path.basename(savePath);
-    item.setSavePath(savePath);
-    send("download:started", {
-      filename,
-      url: requestedUrl,
-    });
-
-    // Some servers answer an expired link with a web page.
-    const isWebPage = item.getMimeType() === "text/html";
-    if (isWebPage) item.cancel();
-
-    item.once("done", async (_downloadEvent, doneState) => {
-      const state = isWebPage ? "interrupted" : reportedState(doneState);
-      const bytesLeft = item.getTotalBytes() - item.getReceivedBytes();
-      activeDownloadHandles.delete(requestedUrl);
-      pendingDownloadMetadata.delete(startUrl);
-      const finish = pendingDownloadResolvers.get(startUrl);
-      pendingDownloadResolvers.delete(startUrl);
-      let reason;
-      if (isWebPage) reason = failureReason("HTTP Error 404");
-      else if (state === "interrupted" && !appClosing) {
-        reason = await directFailureReason(startUrl, {
-          bytesLeft,
-          directory: settings.downloadDirectory,
-        });
-      }
-      finish?.({ filename, outputPath: savePath, reason, state });
-    });
-
-    item.on("updated", (_downloadEvent, state) => {
-      // Giving up on a download reports one last update after it is done.
-      if (activeDownloadHandles.get(requestedUrl) !== item) return;
-      send("download:progress", {
-        filename,
-        phase:
-          state === "interrupted"
-            ? "Connection lost. Reconnecting…"
-            : undefined,
-        receivedBytes: item.getReceivedBytes(),
-        state,
-        totalBytes: item.getTotalBytes(),
-        url: requestedUrl,
-      });
-    });
-  });
 }
 
 async function approveCompanion({ number, signal }) {
@@ -537,33 +400,6 @@ function createTray() {
   tray.on("double-click", showMainWindow);
 }
 
-// The links in some text that Media Scout can look up, such as the one in a
-// share message. Long text is cut, as nothing that size is a list of links.
-function supportedLinksIn(text) {
-  const options = { authorizedDomains: settings.preferences.authorizedDomains };
-  const links = String(text)
-    .slice(0, 20_000)
-    .split(/\s+/)
-    .filter(
-      (word) =>
-        word &&
-        (normalizePlaylistUrl(word) || normalizePublicPage(word, options)),
-    );
-  return [...new Set(links)];
-}
-
-// Offers the supported links copied anywhere, when the user chose that.
-function watchClipboard() {
-  clipboardTimer = setInterval(() => {
-    if (settings.preferences.clipboardMode !== "watch") return;
-    const value = clipboard.readText().trim();
-    if (!value || value === lastClipboardText) return;
-    lastClipboardText = value;
-    const urls = supportedLinksIn(value);
-    if (urls.length) send("clipboard:suggestion", { urls });
-  }, 1_500);
-}
-
 app.whenReady().then(() => {
   if (!isFirstInstance) return;
   appData = new AppData(app.getPath("userData"));
@@ -596,7 +432,15 @@ app.whenReady().then(() => {
     openAtLogin: settings.preferences.openAtLogin === true,
   });
   cleanupTemporaryFiles();
-  configureMediaSession();
+  browserDownloads = createBrowserDownloads({
+    detected,
+    downloader,
+    handles: activeDownloadHandles,
+    isClosing: () => appClosing,
+    mediaSession: session.fromPartition(MEDIA_PARTITION),
+    send,
+    settings,
+  });
   previews = createPreviews({
     directory: previewDirectory(),
     ffmpegPath,
@@ -626,7 +470,12 @@ app.whenReady().then(() => {
     setTimeout(updateYtDlpIfDue, 10_000);
     ytDlpTimer = setInterval(updateYtDlpIfDue, 60 * 60 * 1000);
   }
-  watchClipboard();
+  stopWatchingClipboard = watchClipboard({
+    authorizedDomains: () => settings.preferences.authorizedDomains,
+    clipboard,
+    isWatching: () => settings.preferences.clipboardMode === "watch",
+    offer: (urls) => send("clipboard:suggestion", { urls }),
+  });
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -638,7 +487,7 @@ app.on("before-quit", () => {
   downloadQueue?.close();
   clearTimeout(captureBridgeRetryTimer);
   clearInterval(ytDlpTimer);
-  clearInterval(clipboardTimer);
+  stopWatchingClipboard?.();
   if (captureBridge) captureBridge.shutdown();
   // The saved queue starts these again, so what they wrote is of no more use.
   for (const { temporaryPath } of children.cancelAllNow()) {
@@ -681,7 +530,8 @@ registerIpcHandlers(ipcMain, {
   },
   recoverableFiles,
   settings,
-  supportedLinksIn,
+  supportedLinksIn: (text) =>
+    supportedLinksIn(text, settings.preferences.authorizedDomains),
   get appData() {
     return appData;
   },

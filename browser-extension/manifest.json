@@ -3,7 +3,14 @@
   "name": "Media Scout Companion",
   "version": "0.7.14",
   "description": "Resolve supported public Instagram, YouTube, Bilibili, Douyin, and Re:ANIME videos through Media Scout.",
-  "permissions": ["alarms", "storage", "tabs", "webRequest", "downloads"],
+  "permissions": [
+    "alarms",
+    "contextMenus",
+    "downloads",
+    "storage",
+    "tabs",
+    "webRequest"
+  ],
   "host_permissions": [
     "<all_urls>",
     "https://*.instagram.com/*",
@@ -59,5 +66,13 @@
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "commands": {
+    "send-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Send this page to Media Scout"
+    }
   }
 }
