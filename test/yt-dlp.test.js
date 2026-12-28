@@ -13,7 +13,11 @@ test("gives yt-dlp this app as its JavaScript runtime", () => {
     "https://example.com/",
   ]);
   assert.equal(options.env.ELECTRON_RUN_AS_NODE, "1");
-  assert.equal(options.env.PATH, process.env.PATH);
+  // Windows names it `Path`, and only process.env ignores the case.
+  const pathKey = Object.keys(options.env).find(
+    (key) => key.toUpperCase() === "PATH",
+  );
+  assert.equal(options.env[pathKey], process.env.PATH);
 });
 
 test("applies the quality preferences to the YouTube format", () => {
