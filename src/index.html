@@ -30,6 +30,20 @@
           aria-label="Paste links"
           placeholder="Paste or drop links, a share message or a YouTube playlist"
         ></textarea>
+        <button
+          id="pasteClipboard"
+          class="paste-button"
+          type="button"
+          title="Paste from the clipboard"
+          aria-label="Paste from the clipboard"
+        >
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="8" y="2.5" width="8" height="4" rx="1" />
+            <path
+              d="M16 4.5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h2"
+            />
+          </svg>
+        </button>
         <button id="batchCaptureButton" class="primary-button">Add</button>
       </div>
       <div class="titlebar-actions">
@@ -143,7 +157,7 @@
             <div id="clipboardSuggestion" class="clipboard-suggestion" hidden>
               <span id="clipboardSuggestionText"></span>
               <button id="acceptClipboardButton" class="primary-button">
-                Resolve
+                Add
               </button>
               <button id="dismissClipboardButton" class="quiet-button">
                 Dismiss
@@ -421,10 +435,17 @@
             </label>
             <label class="setting-row">
               <span class="setting-text">
-                <strong>Watch the clipboard</strong>
-                <small>Offers links you copy from supported sites.</small>
+                <strong>Links you copy</strong>
+                <small
+                  >What Media Scout does with a link to a supported site that
+                  you copy. Ctrl+V adds copied links at any time.</small
+                >
               </span>
-              <input id="clipboardMonitoring" class="switch" type="checkbox" />
+              <select id="clipboardMode">
+                <option value="fill">Put in the link bar</option>
+                <option value="watch">Collect in the background</option>
+                <option value="off">Ignore</option>
+              </select>
             </label>
             <label class="setting-row">
               <span class="setting-text">

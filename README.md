@@ -15,9 +15,11 @@ audio/video preview before its link is copied or the file is saved.
 - Quality, audio-only and subtitle choices for each video.
 - Expired media links are refreshed from their page, and failed downloads say why and can be
   tried again.
-- Batch URL capture by pasting or dropping links, optional clipboard suggestions, quality/codec/file-size preferences,
-  and audio-only (MP3) downloads.
+- Batch URL capture by pasting or dropping links, quality/codec/file-size preferences, and audio-only (MP3)
+  downloads. A link you copy appears in the link bar when you switch to the app (or is collected in the
+  background, or ignored: your choice), and Ctrl+V outside a text field adds copied links straight away.
 - One-click pairing: the companion asks, and you approve it in the desktop app.
+- After an app update, the companion reloads itself into the new version when it runs from the app's folder.
 - A warning when the browser extension is older than the app.
 - Persistent pairing with live companion health, repair, and credential reset controls.
 - Restorable download queue with configurable concurrency, per-download speed limits,

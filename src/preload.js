@@ -64,6 +64,7 @@ contextBridge.exposeInMainWorld("mediaScout", {
     ipcRenderer.on("download:finished", (_event, data) => callback(data)),
   onDownloadProgress: (callback) =>
     ipcRenderer.on("download:progress", (_event, data) => callback(data)),
+  readClipboard: () => ipcRenderer.invoke("clipboard:read"),
   onClipboardSuggestion: (callback) =>
     ipcRenderer.on("clipboard:suggestion", (_event, data) => callback(data)),
   onUpdateStatus: (callback) =>

@@ -81,6 +81,40 @@ test("delivers a force-refresh command to the paired companion", async () => {
   }
 });
 
+test("asks an older extension to reload once per version", async () => {
+  let latest = "2.0.0";
+  const server = startCaptureBridge(() => {}, 0, undefined, {
+    extensionVersion: () => latest,
+  });
+  await new Promise((resolve) => server.once("listening", resolve));
+  const { port } = server.address();
+  const poll = async (version) => {
+    const response = await fetch(`http://127.0.0.1:${port}/commands`, {
+      headers: {
+        Origin: "chrome-extension://trustedcompanion",
+        "X-Media-Scout-Version": version,
+      },
+    });
+    return (await response.json()).commands.map(({ type, version }) => ({
+      type,
+      version,
+    }));
+  };
+  try {
+    assert.deepEqual(await poll("1.9.0"), [
+      { type: "reload", version: "2.0.0" },
+    ]);
+    assert.deepEqual(await poll("1.9.0"), []);
+    assert.deepEqual(await poll("2.0.0"), []);
+    latest = "2.1.0";
+    assert.deepEqual(await poll("2.0.0"), [
+      { type: "reload", version: "2.1.0" },
+    ]);
+  } finally {
+    server.shutdown();
+  }
+});
+
 test("pairs with one extension origin for the lifetime of the bridge", async () => {
   const server = startCaptureBridge(() => {}, 0);
   await new Promise((resolve) => server.once("listening", resolve));

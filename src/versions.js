@@ -1,5 +1,8 @@
 "use strict";
 
+const fs = require("node:fs");
+const path = require("node:path");
+
 // Negative when left is older, positive when it is newer.
 function compareVersions(left, right) {
   const a = String(left).split(".").map(Number);
@@ -11,4 +14,16 @@ function compareVersions(left, right) {
   return 0;
 }
 
-module.exports = { compareVersions };
+// The version of the browser extension in a folder, from its manifest.
+function bundledExtensionVersion(directory) {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(directory, "manifest.json"), "utf8"),
+    );
+    return { available: true, version: String(manifest.version || "") };
+  } catch {
+    return { available: false, version: "" };
+  }
+}
+
+module.exports = { bundledExtensionVersion, compareVersions };

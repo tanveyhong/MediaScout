@@ -8,7 +8,9 @@ const DEFAULT_PREFERENCES = Object.freeze({
   audioOnly: false,
   authorizedDomains: "",
   autoUpdateYtDlp: true,
-  clipboardMonitoring: false,
+  // "fill" puts a copied link in the link bar when the window comes forward,
+  // "watch" collects every link copied while the app runs, "off" does neither.
+  clipboardMode: "fill",
   closeBehavior: "quit",
   concurrentDownloads: 2,
   filenameTemplate: "{title}",
@@ -22,6 +24,15 @@ const DEFAULT_PREFERENCES = Object.freeze({
   speedLimitKbps: 0,
   theme: "system",
 });
+
+// Before 0.7.14 the clipboard had a single on/off switch for watching it.
+function migratedPreferences(saved) {
+  const { clipboardMonitoring, ...preferences } = saved || {};
+  if (clipboardMonitoring === true && !preferences.clipboardMode) {
+    preferences.clipboardMode = "watch";
+  }
+  return preferences;
+}
 
 const newPairingCode = () => crypto.randomInt(100_000, 1_000_000).toString();
 
@@ -51,7 +62,10 @@ class Settings {
         this.downloadDirectory = saved.downloadDirectory;
       }
       this.alwaysOnTop = saved.alwaysOnTop === true;
-      this.preferences = { ...this.preferences, ...(saved.preferences || {}) };
+      this.preferences = {
+        ...this.preferences,
+        ...migratedPreferences(saved.preferences),
+      };
     } catch {
       // First launch or an unreadable file keeps the defaults.
     }

@@ -16,6 +16,7 @@ const {
 } = require("./bridge/respond");
 const { resolvePublicPage } = require("./page-resolver");
 const { normalizeDomainList } = require("./provider-registry");
+const { compareVersions } = require("./versions");
 
 const DEFAULT_BRIDGE_PORT = 48_731;
 const MAX_CAPTURE_PAYLOAD = 1024 * 1024;
@@ -56,6 +57,9 @@ function startCaptureBridge(
   const commands = [];
   // When each paired extension last checked in, and its version.
   const extensions = new Map();
+  // Each extension is asked once to reload into a newer version, so one
+  // loaded from an old folder is not asked over and over.
+  const reloadsAsked = new Set();
   const sockets = new Set();
   let server;
   const proxies = new MediaProxies({
@@ -80,6 +84,17 @@ function startCaptureBridge(
   });
 
   // The extension's requests, by method and path.
+  // Asks an extension older than the one that comes with the app to reload,
+  // which loads the new files when it runs from the app's folder.
+  function reloadCommand(key, version) {
+    const latest = bridgeOptions.extensionVersion?.() || "";
+    if (!latest || compareVersions(version || "0", latest) >= 0) return [];
+    const asked = `${key}@${latest}`;
+    if (reloadsAsked.has(asked)) return [];
+    reloadsAsked.add(asked);
+    return [{ createdAt: Date.now(), type: "reload", version: latest }];
+  }
+
   const routes = {
     "GET /status": (request, response, origin) =>
       json(
@@ -132,10 +147,9 @@ function startCaptureBridge(
         json(response, 403, EXTENSION_REQUIRED);
         return;
       }
-      extensions.set(request.headers["x-media-scout-pairing"] || origin, {
-        seenAt: Date.now(),
-        version: String(request.headers["x-media-scout-version"] || ""),
-      });
+      const key = request.headers["x-media-scout-pairing"] || origin;
+      const version = String(request.headers["x-media-scout-version"] || "");
+      extensions.set(key, { seenAt: Date.now(), version });
       json(
         response,
         200,
@@ -144,7 +158,10 @@ function startCaptureBridge(
           authorizedDomains: normalizeDomainList(
             bridgeOptions.getAuthorizedDomains?.(),
           ),
-          commands: commands.splice(0, commands.length),
+          commands: [
+            ...reloadCommand(key, version),
+            ...commands.splice(0, commands.length),
+          ],
           ok: true,
         },
         origin,

@@ -9,7 +9,7 @@ const preferenceInputs = {
   audioOnly: $("#audioOnly"),
   authorizedDomains: $("#authorizedDomains"),
   autoUpdateYtDlp: $("#autoUpdateYtDlp"),
-  clipboardMonitoring: $("#clipboardMonitoring"),
+  clipboardMode: $("#clipboardMode"),
   closeBehavior: $("#closeBehavior"),
   concurrentDownloads: $("#concurrentDownloads"),
   filenameTemplate: $("#filenameTemplate"),
@@ -24,6 +24,7 @@ const preferenceInputs = {
 };
 const TEXT_PREFERENCES = [
   "authorizedDomains",
+  "clipboardMode",
   "closeBehavior",
   "filenameTemplate",
   "theme",

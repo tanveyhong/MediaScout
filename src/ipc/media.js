@@ -31,6 +31,12 @@ function registerMediaHandlers(ipcMain, context) {
     return { ok: true, results };
   });
 
+  // The copied text, and which of its links Media Scout can look up.
+  ipcMain.handle("clipboard:read", () => {
+    const text = clipboard.readText().trim().slice(0, 20_000);
+    return { text, supported: context.supportedLinksIn(text) };
+  });
+
   ipcMain.handle("media:copy", (_event, url) => {
     const approved = detected.approved(url);
     if (!approved) return { ok: false, message: NOT_DETECTED };
