@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decodePlaylist, decodeSegment } = require("../src/reanime-resolver");
+const { decodePlaylist, decodeSegment } = require("../src/providers/reanime");
 
 test("decodes FlixCloud playlists with the WASM-derived key", () => {
   const key = Buffer.from("0123456789abcdef0123456789abcdef");

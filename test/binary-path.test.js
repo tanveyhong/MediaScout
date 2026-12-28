@@ -31,7 +31,7 @@ test("maps pnpm binary paths to Electron Builder's flattened unpacked layout", (
 });
 
 test("FFmpeg spawn call sites normalize the packaged binary path", () => {
-  for (const relativePath of ["src/main.js", "src/capture-bridge.js"]) {
+  for (const relativePath of ["src/main.js", "src/bridge/probe.js"]) {
     const source = fs.readFileSync(
       path.join(__dirname, "..", relativePath),
       "utf8",
