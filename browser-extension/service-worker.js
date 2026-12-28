@@ -2,7 +2,6 @@
 
 const sentKeys = new Map();
 const recentMediaByTab = new Map();
-const pendingShareTabs = new Map();
 const instagramCaptureTimers = new Map();
 
 async function bridgeHeaders(contentType = false) {
@@ -395,67 +394,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== "media-played") return;
   const networkMedia = preferredMediaUrl(sender.tab?.id, message.mediaUrl);
   const allCandidates = combinedMediaCandidates(sender.tab?.id, message);
-  (async () => {
-    const resolved = await resolvePage(
-      sender.tab?.url || message.pageUrl || "",
-      {
-        ...message,
-        mediaCandidates: allCandidates,
-        mediaUrl: networkMedia,
-      },
-    );
-    if (resolved && pendingShareTabs.has(sender.tab?.id)) {
-      await finishPendingShareTab(sender.tab.id);
-    }
-  })();
+  resolvePage(sender.tab?.url || message.pageUrl || "", {
+    ...message,
+    mediaCandidates: allCandidates,
+    mediaUrl: networkMedia,
+  });
 });
-
-async function finishPendingShareTab(tabId) {
-  const pending = pendingShareTabs.get(tabId);
-  if (!pending) return;
-  pendingShareTabs.delete(tabId);
-  await chrome.tabs.remove(tabId).catch(() => {});
-  if (pending.returnTabId) {
-    await chrome.tabs
-      .update(pending.returnTabId, { active: true })
-      .catch(() => {});
-  }
-}
-
-async function tryPendingShareTab(tabId) {
-  const pending = pendingShareTabs.get(tabId);
-  if (!pending) return;
-  if (Date.now() - pending.startedAt > 18_000) {
-    await finishPendingShareTab(tabId);
-    return;
-  }
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) {
-    pendingShareTabs.delete(tabId);
-    return;
-  }
-  await chrome.tabs
-    .sendMessage(tabId, { autoplay: true, type: "capture-now" })
-    .catch(() => ({}));
-  await new Promise((resolve) => setTimeout(resolve, 900));
-  const payload = await chrome.tabs
-    .sendMessage(tabId, { type: "capture-now" })
-    .catch(() => ({}));
-  const networkMedia = preferredMediaUrl(tabId, payload?.mediaUrl);
-  const allCandidates = combinedMediaCandidates(tabId, payload);
-  if (networkMedia) {
-    const resolved = await resolvePage(tab.url || payload?.pageUrl || "", {
-      ...payload,
-      mediaCandidates: allCandidates,
-      mediaUrl: networkMedia,
-    });
-    if (resolved) {
-      await finishPendingShareTab(tabId);
-      return;
-    }
-  }
-  setTimeout(() => tryPendingShareTab(tabId), 1_500);
-}
 
 async function captureSupportedTab(tabId, tabUrl = "") {
   const tab = tabUrl
@@ -476,9 +420,6 @@ async function captureSupportedTab(tabId, tabUrl = "") {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "complete" && pendingShareTabs.has(tabId)) {
-    setTimeout(() => tryPendingShareTab(tabId), 1_200);
-  }
   if (
     (changeInfo.status === "complete" || typeof changeInfo.url === "string") &&
     isWebPage(changeInfo.url || tab.url || "")
@@ -524,25 +465,6 @@ async function pollCommands() {
               mediaCandidates: allCandidates,
               mediaUrl: networkMedia,
               requested: true,
-            });
-          }
-        } else if (
-          command.type === "resolve-douyin-share" &&
-          isWebPage(command.url || "") &&
-          /(?:^|\.)douyin\.com$/i.test(new URL(command.url).hostname)
-        ) {
-          const [returnTab] = await chrome.tabs.query({
-            active: true,
-            currentWindow: true,
-          });
-          const tab = await chrome.tabs.create({
-            active: true,
-            url: command.url,
-          });
-          if (tab?.id) {
-            pendingShareTabs.set(tab.id, {
-              returnTabId: returnTab?.id,
-              startedAt: Date.now(),
             });
           }
         }

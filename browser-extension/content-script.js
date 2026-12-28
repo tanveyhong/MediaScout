@@ -181,21 +181,6 @@ document.addEventListener(
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "capture-now") {
     (async () => {
-      const media = targetMedia();
-      if (message.autoplay && media?.paused) {
-        media.muted = true;
-        media.play().catch(() => {
-          const rect = media.getBoundingClientRect();
-          media.dispatchEvent(
-            new MouseEvent("click", {
-              bubbles: true,
-              clientX: rect.left + rect.width / 2,
-              clientY: rect.top + rect.height / 2,
-              view: window,
-            }),
-          );
-        });
-      }
       const payload = await currentMediaPayload();
       if (payload) {
         chrome.runtime

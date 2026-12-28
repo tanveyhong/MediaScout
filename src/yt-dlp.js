@@ -49,7 +49,6 @@ function ytDlpJson(url, options = {}, { timeout = 30_000 } = {}) {
       ? ["--flat-playlist", "--playlist-end", String(options.playlistEnd)]
       : ["--no-playlist", "--skip-download"]),
     ...(options.format ? ["--format", options.format] : []),
-    ...(options.cookies ? ["--cookies", options.cookies] : []),
     url,
   ]);
   return new Promise((resolve, reject) => {

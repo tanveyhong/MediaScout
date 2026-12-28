@@ -17,14 +17,29 @@
         <h1>Media Scout</h1>
         <span id="headerVersion" class="version-badge">v—</span>
       </div>
+      <div class="paste-bar">
+        <svg class="icon paste-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path
+            d="M10 14a4.5 4.5 0 0 0 6.36 0l3.18-3.18a4.5 4.5 0 0 0-6.36-6.36L11.6 6.04M14 10a4.5 4.5 0 0 0-6.36 0l-3.18 3.18a4.5 4.5 0 0 0 6.36 6.36l1.58-1.58"
+          />
+        </svg>
+        <textarea
+          id="batchUrls"
+          rows="1"
+          wrap="off"
+          aria-label="Paste links"
+          placeholder="Paste or drop links, a share message or a YouTube playlist"
+        ></textarea>
+        <button id="batchCaptureButton" class="primary-button">Add</button>
+      </div>
       <div class="titlebar-actions">
         <button id="updateButton" class="primary-button" type="button" hidden>
           Update
         </button>
-        <div id="connectionStatus" class="status-pill">
+        <button id="connectionStatus" class="status-pill" type="button">
           <span class="status-dot"></span>
-          <span id="connectionStatusText">Checking companion...</span>
-        </div>
+          <span id="connectionStatusText">Checking extension…</span>
+        </button>
         <button
           id="pinButton"
           class="pin-button"
@@ -33,8 +48,8 @@
           aria-label="Keep Media Scout on top"
           aria-pressed="false"
         >
-          <svg class="pin-symbol" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M7 4h10M9 4v6l-3 3h12l-3-3V4M12 13v7" />
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 3.5h8M9.5 3.5v6L6.5 13h11l-3-3.5v-6M12 13v7.5" />
           </svg>
         </button>
         <div class="window-controls" aria-label="Window controls">
@@ -57,7 +72,7 @@
             aria-label="Maximize"
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">
-              <rect x="3.5" y="3.5" width="9" height="9" rx="1" />
+              <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
             </svg>
           </button>
           <button
@@ -82,13 +97,26 @@
           data-view="browser"
           title="Captured media"
         >
-          <span class="nav-icon">⌂</span><span class="nav-label">Shelf</span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M3.5 13.5h4.25l1.5 2.5h5.5l1.5-2.5h4.25M6 5h12l2.5 8.5v4.75A1.75 1.75 0 0 1 18.75 20H5.25A1.75 1.75 0 0 1 3.5 18.25V13.5z"
+            />
+          </svg>
+          <span class="nav-label">Shelf</span>
         </button>
         <button class="nav-button" data-view="library" title="Downloads">
-          <span class="nav-icon">↓</span><span class="nav-label">Library</span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3.5v11.5m-4.75-4.75L12 15l4.75-4.75M4.5 20h15" />
+          </svg>
+          <span class="nav-label">Library</span>
         </button>
         <button class="nav-button" data-view="settings" title="Settings">
-          <span class="nav-icon">⚙</span><span class="nav-label">Settings</span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h9m4 0h3M4 17h3m4 0h9" />
+            <circle cx="15" cy="7" r="2.25" />
+            <circle cx="9" cy="17" r="2.25" />
+          </svg>
+          <span class="nav-label">Settings</span>
         </button>
       </nav>
 
@@ -100,9 +128,7 @@
           hidden
         >
           <button class="settings-tab" data-view="settings">General</button>
-          <button class="settings-tab" data-view="setup">
-            Extension setup
-          </button>
+          <button class="settings-tab" data-view="setup">Extension</button>
           <button class="settings-tab" data-view="supports">
             Supported sites
           </button>
@@ -111,19 +137,9 @@
           </button>
           <button class="settings-tab" data-view="about">About</button>
         </nav>
+
         <main id="browserView" class="app-view active">
-          <aside class="results-panel">
-            <div class="paste-bar">
-              <textarea
-                id="batchUrls"
-                rows="1"
-                aria-label="Paste URLs"
-                placeholder="Paste or drop URLs or a YouTube playlist, then press Enter"
-              ></textarea>
-              <button id="batchCaptureButton" class="primary-button">
-                Add
-              </button>
-            </div>
+          <div class="shelf">
             <div id="clipboardSuggestion" class="clipboard-suggestion" hidden>
               <span id="clipboardSuggestionText"></span>
               <button id="acceptClipboardButton" class="primary-button">
@@ -135,7 +151,7 @@
             </div>
             <div class="results-heading">
               <h2>
-                <span id="resultCount">0</span> files
+                <span id="resultCount">0 files</span>
                 <span id="totalSize" class="total-size"></span>
               </h2>
               <div id="selectionBar" class="selection-bar" hidden>
@@ -151,31 +167,98 @@
                 </button>
               </div>
               <div class="results-heading-actions">
-                <button id="selectAllMedia" class="quiet-button">
+                <button id="selectAllMedia" class="ghost-button">
                   Select all
                 </button>
                 <button
                   id="forceRefreshButton"
-                  class="quiet-button"
+                  class="ghost-button"
                   title="Capture the active browser tab again"
                 >
                   Refresh
                 </button>
-                <button id="clearButton" class="quiet-button">Clear</button>
+                <button id="clearButton" class="ghost-button">Clear</button>
+                <div class="view-toggle" role="group" aria-label="Layout">
+                  <button
+                    id="gridLayout"
+                    class="view-option"
+                    title="Grid"
+                    aria-label="Grid"
+                    aria-pressed="true"
+                  >
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="4" y="4" width="6.5" height="6.5" rx="1.5" />
+                      <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" />
+                      <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" />
+                      <rect
+                        x="13.5"
+                        y="13.5"
+                        width="6.5"
+                        height="6.5"
+                        rx="1.5"
+                      />
+                    </svg>
+                  </button>
+                  <button
+                    id="listLayout"
+                    class="view-option"
+                    title="List"
+                    aria-label="List"
+                    aria-pressed="false"
+                  >
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"
+                      />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
+            <details id="failedLinks" class="failed-links" hidden>
+              <summary>
+                <span class="failed-icon" aria-hidden="true">!</span>
+                <span id="failedSummary"></span>
+                <span class="failed-toggle"></span>
+                <button id="dismissFailed" class="ghost-button" type="button">
+                  Dismiss
+                </button>
+              </summary>
+              <div id="failedList" class="failed-list"></div>
+            </details>
             <div id="emptyState" class="empty-state">
-              <div class="radar"><span></span><span></span><span></span></div>
-              <h3>Waiting for media</h3>
-              <p>Play a supported public post in Opera GX, Edge, or Chrome.</p>
+              <div class="empty-icon">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M10 14a4.5 4.5 0 0 0 6.36 0l3.18-3.18a4.5 4.5 0 0 0-6.36-6.36L11.6 6.04M14 10a4.5 4.5 0 0 0-6.36 0l-3.18 3.18a4.5 4.5 0 0 0 6.36 6.36l1.58-1.58"
+                  />
+                </svg>
+              </div>
+              <h3>Paste a link to start</h3>
+              <p>
+                Paste or drop a video link above. With the browser extension,
+                videos you play are added too.
+              </p>
+              <div class="site-chips" aria-label="Some supported sites">
+                <span>YouTube</span><span>Bilibili</span><span>Douyin</span
+                ><span>Instagram</span>
+              </div>
             </div>
-            <div id="resultsList" class="results-list" aria-live="polite"></div>
-          </aside>
+            <div
+              id="resultsList"
+              class="results-list"
+              data-layout="grid"
+              aria-live="polite"
+            ></div>
+          </div>
         </main>
 
         <section id="libraryView" class="page-view app-view">
           <header class="page-heading">
-            <h2>Library</h2>
+            <div>
+              <h2>Library</h2>
+              <p>Downloads in progress and everything you've saved.</p>
+            </div>
             <div class="history-actions">
               <button id="pauseAllDownloads" class="quiet-button">
                 Pause active
@@ -189,19 +272,25 @@
             </div>
           </header>
           <div id="downloadQueueList" class="history-list queue-list"></div>
-          <input
-            id="historySearch"
-            type="search"
-            placeholder="Search title, source, or filename"
-          />
-          <div class="history-controls">
-            <select id="historyState">
+          <div class="library-toolbar">
+            <div class="search-field">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="6.5" />
+                <path d="m16 16 4.5 4.5" />
+              </svg>
+              <input
+                id="historySearch"
+                type="search"
+                placeholder="Search title, source or filename"
+              />
+            </div>
+            <select id="historyState" aria-label="Filter by state">
               <option value="">All states</option>
               <option value="completed">Completed</option>
               <option value="interrupted">Failed</option>
               <option value="cancelled">Cancelled</option>
             </select>
-            <select id="historySort">
+            <select id="historySort" aria-label="Sort">
               <option value="newest">Newest first</option>
               <option value="oldest">Oldest first</option>
               <option value="largest">Largest first</option>
@@ -213,334 +302,332 @@
         <section id="settingsView" class="page-view app-view">
           <header class="page-heading">
             <div>
-              <span class="eyebrow">Media Scout</span>
               <h2>Settings</h2>
+              <p>Saved as soon as you change them.</p>
             </div>
-            <p>Configure automatic browser playback capture.</p>
           </header>
-          <div class="settings-grid">
-            <article class="settings-card download-location-card">
-              <div>
-                <h3>Download location</h3>
-                <p>Choose where saved media files are stored.</p>
-                <div class="folder-picker">
-                  <code id="downloadDirectory">Loading…</code>
-                  <button id="browseDownloadDirectory" class="primary-button">
-                    Browse
-                  </button>
-                </div>
-              </div>
-            </article>
-            <article class="settings-card">
-              <div>
-                <h3>Browser companion</h3>
-                <p>
-                  Automatically detect direct media played in Edge or Chrome.
-                </p>
-                <p id="companionHealth">Checking companion health...</p>
-                <button id="resetPairing" class="quiet-button">
-                  Disconnect browsers
-                </button>
-              </div>
-            </article>
-            <article class="settings-card">
-              <div>
-                <h3>Install the development extension</h3>
-                <p>Load this folder as an unpacked extension:</p>
-                <code id="extensionPath"
-                  >C:\Projects\MediaScout\browser-extension</code
+
+          <h3 class="group-title">Downloads</h3>
+          <div class="settings-group">
+            <div class="setting-row">
+              <span class="setting-text">
+                <strong>Download location</strong>
+                <code id="downloadDirectory">Loading…</code>
+              </span>
+              <button id="browseDownloadDirectory" class="quiet-button">
+                Change…
+              </button>
+            </div>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Maximum quality</strong>
+                <small>The quality picked for new finds.</small>
+              </span>
+              <select id="maxHeight">
+                <option value="0">Best available</option>
+                <option value="2160">2160p</option>
+                <option value="1440">1440p</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+              </select>
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Prefer H.264 video</strong>
+                <small>Plays on every PC and editor.</small>
+              </span>
+              <input id="preferH264" class="switch" type="checkbox" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Save audio only</strong>
+                <small>Saves an MP3 instead of the video.</small>
+              </span>
+              <input id="audioOnly" class="switch" type="checkbox" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Maximum file size</strong>
+                <small>In MB. 0 means no limit.</small>
+              </span>
+              <input id="maxFileSizeMb" type="number" min="0" step="50" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Downloads at once</strong>
+                <small>From 1 to 6.</small>
+              </span>
+              <input id="concurrentDownloads" type="number" min="1" max="6" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Speed limit per download</strong>
+                <small
+                  >In KB/s. 0 means no limit. Streams (HLS) aren't
+                  limited.</small
                 >
-              </div>
-            </article>
-            <article class="settings-card">
-              <div class="preference-controls">
-                <h3>Capture preferences</h3>
-                <label>
-                  Authorized domains you control
-                  <textarea
-                    id="authorizedDomains"
-                    rows="3"
-                    placeholder="media.example.com&#10;assets.example.org"
-                  ></textarea>
-                </label>
-                <label
-                  ><input id="preferH264" type="checkbox" /> Prefer H.264
-                  video</label
+              </span>
+              <input id="speedLimitKbps" type="number" min="0" step="100" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>File name</strong>
+                <small>Use {title}, {platform} and {date}.</small>
+              </span>
+              <input id="filenameTemplate" class="wide-input" value="{title}" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Pause on battery</strong>
+                <small>Holds the queue while the PC runs on battery.</small>
+              </span>
+              <input id="pauseOnBattery" class="switch" type="checkbox" />
+            </label>
+          </div>
+
+          <h3 class="group-title">App</h3>
+          <div class="settings-group">
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Theme</strong>
+                <small>System follows your Windows colour mode.</small>
+              </span>
+              <select id="theme">
+                <option value="system">System</option>
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+              </select>
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Closing the window</strong>
+              </span>
+              <select id="closeBehavior">
+                <option value="quit">Quits Media Scout</option>
+                <option value="tray">Keeps it in the tray</option>
+              </select>
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Start with Windows</strong>
+              </span>
+              <input id="openAtLogin" class="switch" type="checkbox" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Notify when a download finishes</strong>
+              </span>
+              <input id="nativeNotifications" class="switch" type="checkbox" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Watch the clipboard</strong>
+                <small>Offers links you copy from supported sites.</small>
+              </span>
+              <input id="clipboardMonitoring" class="switch" type="checkbox" />
+            </label>
+            <label class="setting-row">
+              <span class="setting-text">
+                <strong>Keep the video extractor up to date</strong>
+                <small>Updates yt-dlp, which reads most sites.</small>
+              </span>
+              <input id="autoUpdateYtDlp" class="switch" type="checkbox" />
+            </label>
+          </div>
+
+          <h3 class="group-title">Browser extension</h3>
+          <div class="settings-group">
+            <div class="setting-row">
+              <span class="setting-text">
+                <strong>Connection</strong>
+                <small id="companionHealth">Checking…</small>
+              </span>
+              <button id="resetPairing" class="quiet-button">
+                Disconnect browsers
+              </button>
+            </div>
+            <div class="setting-row">
+              <span class="setting-text">
+                <strong>Extension folder</strong>
+                <code id="extensionPath">Loading…</code>
+              </span>
+            </div>
+            <label class="setting-row stacked">
+              <span class="setting-text">
+                <strong>Your own sites</strong>
+                <small
+                  >Media Scout reads pages from these too. One domain per
+                  line.</small
                 >
-                <label
-                  ><input id="audioOnly" type="checkbox" /> Audio-only downloads
-                  (MP3)</label
+              </span>
+              <textarea
+                id="authorizedDomains"
+                rows="3"
+                placeholder="media.example.com&#10;assets.example.org"
+              ></textarea>
+            </label>
+          </div>
+
+          <h3 class="group-title">Privacy</h3>
+          <div class="settings-group">
+            <div class="setting-row">
+              <span class="setting-text">
+                <strong>Clear local data</strong>
+                <small
+                  >History, logs, finds, cookies, browser storage and these
+                  settings.</small
                 >
-                <label>
-                  Maximum quality
-                  <select id="maxHeight">
-                    <option value="0">Best available</option>
-                    <option value="2160">2160p</option>
-                    <option value="1440">1440p</option>
-                    <option value="1080">1080p</option>
-                    <option value="720">720p</option>
-                  </select>
-                </label>
-                <label>
-                  Maximum file size (MB, 0 for unlimited)
-                  <input id="maxFileSizeMb" type="number" min="0" step="50" />
-                </label>
-                <label
-                  ><input id="clipboardMonitoring" type="checkbox" /> Suggest
-                  supported clipboard URLs</label
-                >
-                <label
-                  ><input id="nativeNotifications" type="checkbox" /> Native
-                  completion notifications</label
-                >
-                <label>
-                  Closing the window
-                  <select id="closeBehavior">
-                    <option value="quit">Quit Media Scout</option>
-                    <option value="tray">Keep running in system tray</option>
-                  </select>
-                </label>
-                <label
-                  ><input id="openAtLogin" type="checkbox" /> Launch with
-                  Windows</label
-                >
-                <label
-                  ><input id="pauseOnBattery" type="checkbox" /> Pause direct
-                  transfers and hold the queue while on battery</label
-                >
-                <label>
-                  Concurrent downloads
-                  <input
-                    id="concurrentDownloads"
-                    type="number"
-                    min="1"
-                    max="6"
-                  />
-                </label>
-                <label>
-                  Speed limit per download (KB/s, 0 for unlimited; HLS streams
-                  are not limited)
-                  <input id="speedLimitKbps" type="number" min="0" step="100" />
-                </label>
-                <label
-                  ><input id="autoUpdateYtDlp" type="checkbox" /> Keep the video
-                  extractor (yt-dlp) up to date</label
-                >
-                <label>
-                  Filename template
-                  <input id="filenameTemplate" value="{title}" />
-                </label>
-              </div>
-            </article>
-            <article class="settings-card">
-              <div>
-                <h3>Privacy controls</h3>
-                <p>
-                  Clear local history, logs, detected links, cookies, and
-                  browser storage.
-                </p>
-                <button id="clearPrivateData" class="quiet-button">
-                  Clear local data
-                </button>
-              </div>
-            </article>
+              </span>
+              <button id="clearPrivateData" class="danger-button">Clear</button>
+            </div>
           </div>
         </section>
 
         <section id="setupView" class="page-view app-view setup-view">
-          <header class="page-heading setup-heading">
+          <header class="page-heading">
             <div>
-              <span class="eyebrow">Browser companion</span>
-              <h2>Set up automatic detection</h2>
+              <h2>Set up the browser extension</h2>
+              <p>
+                Optional. Pasted links work without it; with it, videos you play
+                in your browser are added to the Shelf by themselves. It takes
+                about two minutes.
+              </p>
             </div>
-            <p>
-              Install the local extension once, then Media Scout can detect
-              supported media as it plays in your browser.
-            </p>
           </header>
 
-          <div class="setup-layout">
-            <aside class="setup-progress" aria-label="Setup progress">
-              <span class="setup-kicker">About 2 minutes</span>
-              <h3>Before you begin</h3>
-              <p>
-                Keep Media Scout open while installing and testing the
-                companion.
-              </p>
-            </aside>
-
-            <div class="walkthrough">
-              <article class="walkthrough-step">
-                <span class="step-number">1</span>
-                <div class="step-content">
-                  <span class="step-label">Open extensions</span>
-                  <h3>Go to your browser’s extension manager</h3>
-                  <div class="browser-addresses">
-                    <div>
-                      <strong>Opera GX</strong><code>opera://extensions</code>
-                    </div>
-                    <div>
-                      <strong>Chrome</strong><code>chrome://extensions</code>
-                    </div>
-                    <div>
-                      <strong>Microsoft Edge</strong
-                      ><code>edge://extensions</code>
-                    </div>
+          <ol class="walkthrough">
+            <li class="walkthrough-step">
+              <span class="step-number">1</span>
+              <div class="step-content">
+                <h3>Open your browser's extensions page</h3>
+                <p>Paste its address into the address bar.</p>
+                <div class="browser-addresses">
+                  <div>
+                    <strong>Chrome</strong><code>chrome://extensions</code>
                   </div>
-                  <p>
-                    Paste the matching address into the browser address bar and
-                    press Enter.
-                  </p>
-                </div>
-              </article>
-
-              <article class="walkthrough-step">
-                <span class="step-number">2</span>
-                <div class="step-content">
-                  <span class="step-label">Enable installation</span>
-                  <h3>Turn on Developer mode</h3>
-                  <p>
-                    Use the Developer mode switch on the extensions page. In
-                    Opera GX it is located in the upper-right area.
-                  </p>
-                </div>
-              </article>
-
-              <article class="walkthrough-step">
-                <span class="step-number">3</span>
-                <div class="step-content">
-                  <span class="step-label">Choose the companion</span>
-                  <h3>Select “Load unpacked”</h3>
-                  <p>
-                    Choose the Media Scout extension folder shown below—not an
-                    individual file inside it.
-                  </p>
-                  <div class="extension-folder">
-                    <code id="guideExtensionPath">Loading…</code>
-                    <div class="extension-folder-actions">
-                      <button
-                        id="copyExtensionPath"
-                        class="quiet-button"
-                        type="button"
-                      >
-                        Copy path
-                      </button>
-                      <button
-                        id="showExtensionFolder"
-                        class="primary-button"
-                        type="button"
-                      >
-                        Open folder
-                      </button>
-                    </div>
+                  <div>
+                    <strong>Microsoft Edge</strong
+                    ><code>edge://extensions</code>
                   </div>
-                  <p>
-                    Open the companion popup, click Connect, then click Allow in
-                    Media Scout.
-                  </p>
-                </div>
-              </article>
-
-              <article class="walkthrough-step">
-                <span class="step-number">4</span>
-                <div class="step-content">
-                  <span class="step-label">Test detection</span>
-                  <h3>Play a supported public video</h3>
-                  <p>
-                    Leave Media Scout running, open Instagram or Bilibili in the
-                    browser, and play a public video. Its card should appear on
-                    the Capture Shelf automatically.
-                  </p>
-                  <div class="setup-checklist">
-                    <span>✓ Companion extension is enabled</span>
-                    <span>✓ Media Scout is open</span>
-                    <span>✓ Video is public and supported</span>
+                  <div>
+                    <strong>Opera GX</strong><code>opera://extensions</code>
                   </div>
                 </div>
-              </article>
-
-              <div class="setup-finish">
-                <div>
-                  <strong>Ready to test?</strong>
-                  <span>Return to the Shelf and play some media.</span>
-                </div>
-                <button
-                  id="returnToCapture"
-                  class="primary-button"
-                  type="button"
-                >
-                  Open Capture Shelf
-                </button>
               </div>
-            </div>
+            </li>
+
+            <li class="walkthrough-step">
+              <span class="step-number">2</span>
+              <div class="step-content">
+                <h3>Turn on Developer mode</h3>
+                <p>
+                  It's a switch on the extensions page, at the top right in
+                  Chrome and Opera GX, and on the left in Edge.
+                </p>
+              </div>
+            </li>
+
+            <li class="walkthrough-step">
+              <span class="step-number">3</span>
+              <div class="step-content">
+                <h3>Click “Load unpacked” and pick this folder</h3>
+                <div class="extension-folder">
+                  <code id="guideExtensionPath">Loading…</code>
+                  <div class="extension-folder-actions">
+                    <button
+                      id="copyExtensionPath"
+                      class="quiet-button"
+                      type="button"
+                    >
+                      Copy path
+                    </button>
+                    <button
+                      id="showExtensionFolder"
+                      class="quiet-button"
+                      type="button"
+                    >
+                      Open folder
+                    </button>
+                  </div>
+                </div>
+                <p>
+                  Then open the extension's popup, click Connect, and click
+                  Allow in Media Scout.
+                </p>
+              </div>
+            </li>
+
+            <li class="walkthrough-step">
+              <span class="step-number">4</span>
+              <div class="step-content">
+                <h3>Play a video</h3>
+                <p>
+                  Keep Media Scout open and play a public video on a supported
+                  site. It should appear on the Shelf.
+                </p>
+              </div>
+            </li>
+          </ol>
+
+          <div class="setup-finish">
+            <span>Done? Head back and play something.</span>
+            <button id="returnToCapture" class="primary-button" type="button">
+              Go to the Shelf
+            </button>
           </div>
         </section>
 
         <section id="supportsView" class="page-view app-view supports-view">
-          <header class="page-heading supports-heading">
+          <header class="page-heading">
             <div>
-              <span class="eyebrow">Compatibility</span>
               <h2>Supported sites</h2>
+              <p>
+                Paste a link from these, or play a video on them with the
+                extension on. Many more sites work through yt-dlp.
+              </p>
             </div>
-            <p>
-              Media Scout currently detects public videos from these platforms
-              through the browser companion.
-            </p>
           </header>
 
           <div class="support-grid">
-            <article class="support-card instagram">
-              <div class="platform-thumbnail">
-                <img src="../assets/instagram.ico" alt="" />
-              </div>
-              <h3>Instagram</h3>
-            </article>
-
-            <article class="support-card youtube">
+            <article class="support-card">
               <div class="platform-thumbnail">
                 <img src="../assets/youtube.svg" alt="" />
               </div>
               <h3>YouTube</h3>
             </article>
-
-            <article class="support-card bilibili">
+            <article class="support-card">
               <div class="platform-thumbnail">
                 <img src="../assets/bilibili.ico" alt="" />
               </div>
               <h3>Bilibili</h3>
             </article>
-
-            <article class="support-card douyin">
+            <article class="support-card">
               <div class="platform-thumbnail">
                 <img src="../assets/douyin.ico" alt="" />
               </div>
               <h3>Douyin</h3>
             </article>
+            <article class="support-card">
+              <div class="platform-thumbnail">
+                <img src="../assets/instagram.ico" alt="" />
+              </div>
+              <h3>Instagram</h3>
+            </article>
           </div>
-        </section>
-
-        <section id="aboutView" class="page-view app-view">
-          <header class="page-heading">
-            <div>
-              <span id="appVersion" class="eyebrow">Version</span>
-              <h2>About Media Scout</h2>
-            </div>
-            <p>A local-first workspace for authorized direct media.</p>
-          </header>
         </section>
 
         <section id="diagnosticsView" class="page-view app-view">
           <header class="page-heading">
             <div>
-              <span class="eyebrow">System health</span>
               <h2>Diagnostics</h2>
+              <p>What to include when you report a problem.</p>
             </div>
-            <button id="exportDiagnostics" class="primary-button">
+            <button id="exportDiagnostics" class="quiet-button">
               Export report
             </button>
           </header>
-          <div id="diagnosticsContent" class="diagnostics-grid">Loading…</div>
           <div class="update-controls">
+            <span id="updateStatus"></span>
             <button id="updateYtDlp" class="quiet-button">
               Update video extractor
             </button>
@@ -553,13 +640,20 @@
             <button id="installUpdate" class="primary-button" hidden>
               Restart and install
             </button>
-            <span id="updateStatus"></span>
           </div>
+          <div id="diagnosticsContent" class="diagnostics-grid">Loading…</div>
           <p class="privacy-copy">
-            Media Scout resolves public page URLs locally. The companion sends
-            page URLs to the loopback bridge and does not import browser
-            cookies.
+            Media Scout reads public pages on this PC. The extension only sends
+            page addresses to Media Scout, over this PC's loopback address, and
+            does not share browser cookies.
           </p>
+        </section>
+
+        <section id="aboutView" class="page-view app-view about-view">
+          <img class="about-logo" src="assets/media-scout-logo.png" alt="" />
+          <h2>Media Scout</h2>
+          <span id="appVersion" class="about-version">Version</span>
+          <p>Saves the videos you're allowed to keep, on your own PC.</p>
         </section>
       </div>
     </div>
@@ -569,7 +663,15 @@
       <article class="media-card">
         <button class="preview-tile" aria-label="Preview detected media">
           <img class="media-thumbnail" alt="" loading="lazy" />
-          <span class="play-symbol">▶</span><span class="audio-symbol">♪</span>
+          <span class="play-symbol"
+            ><svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 5.5v13l10.5-6.5z" /></svg></span
+          ><span class="audio-symbol"
+            ><svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M9 18V6l11-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"
+              /></svg
+          ></span>
         </button>
         <div class="media-content">
           <strong class="media-host"></strong>
@@ -579,7 +681,7 @@
           </div>
           <div class="download-feedback" aria-live="polite">
             <div class="download-feedback-row">
-              <span class="download-status-label">Preparing…</span>
+              <span class="download-status-label"></span>
               <span class="download-percent"></span>
             </div>
             <div class="download-track">
@@ -599,6 +701,16 @@
           ></select>
         </div>
         <div class="media-actions">
+          <button
+            class="media-pin"
+            title="Pin to top"
+            aria-label="Pin to top"
+            aria-pressed="false"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 3.5h8M9.5 3.5v6L6.5 13h11l-3-3.5v-6M12 13v7.5" />
+            </svg>
+          </button>
           <button class="download-button primary-button">
             <span class="download-icon"></span
             ><span class="download-label">Save</span>
@@ -612,28 +724,30 @@
     <dialog id="previewDialog" class="preview-dialog">
       <div class="preview-shell">
         <header>
-          <div>
-            <span class="eyebrow">Preview</span>
-            <h2 id="previewTitle">Detected media</h2>
-          </div>
+          <h2 id="previewTitle">Detected media</h2>
           <button
             id="closePreviewButton"
             class="icon-button"
             aria-label="Close preview"
           >
-            ×
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4 4 8 8m0-8-8 8" />
+            </svg>
           </button>
         </header>
         <div class="preview-stage">
           <video id="videoPreview" controls playsinline></video>
           <div id="audioPreviewWrap" class="audio-preview">
-            <div class="audio-art">♪</div>
+            <div class="audio-art">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M9 18V6l11-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"
+                />
+              </svg>
+            </div>
             <audio id="audioPreview" controls></audio>
           </div>
-          <div id="previewError" class="preview-error">
-            This source cannot be previewed directly. It may require
-            page-specific authorization, but you can still copy its link.
-          </div>
+          <div id="previewError" class="preview-error"></div>
         </div>
         <footer>
           <div class="preview-details">
@@ -641,7 +755,7 @@
           </div>
           <div class="preview-actions">
             <button id="previewDownloadButton" class="primary-button">
-              Save media
+              Save
             </button>
           </div>
         </footer>
@@ -649,23 +763,20 @@
     </dialog>
 
     <dialog id="rightsDialog" class="rights-dialog">
-      <div class="rights-illustration"><span>✓</span></div>
-      <span class="eyebrow">Session confirmation</span>
       <h2>Download responsibly</h2>
       <p>
-        Confirm that you will only save media you own, public-domain media, or
-        content the rights holder permits you to download.
+        Only save media you own, that is in the public domain, or that its
+        rights holder lets you download.
       </p>
-      <div class="rights-note">
-        Media Scout remembers this choice until you close the app.
-      </div>
-      <div class="rights-actions">
+      <p class="rights-note">Media Scout asks again after it restarts.</p>
+      <div class="dialog-actions">
         <button id="cancelRightsButton" class="quiet-button">Cancel</button>
         <button id="confirmRightsButton" class="primary-button">
-          I understand · Download
+          I understand
         </button>
       </div>
     </dialog>
+
     <dialog id="playlistDialog" class="playlist-dialog">
       <header>
         <h2 id="playlistTitle">Playlist</h2>
@@ -691,12 +802,11 @@
         </select>
       </div>
       <div id="playlistEntries" class="playlist-entries"></div>
-      <div class="rights-actions">
+      <div class="dialog-actions">
         <button id="playlistCancel" class="quiet-button">Cancel</button>
         <button id="playlistSave" class="primary-button">Save</button>
       </div>
     </dialog>
-    <script src="playlist-dialog.js"></script>
-    <script src="renderer.js"></script>
+    <script type="module" src="renderer/app.js"></script>
   </body>
 </html>

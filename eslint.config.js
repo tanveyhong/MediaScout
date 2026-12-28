@@ -4,7 +4,9 @@ const nodeGlobals = {
   AbortController: "readonly",
   AbortSignal: "readonly",
   Buffer: "readonly",
+  Headers: "readonly",
   Response: "readonly",
+  TextDecoder: "readonly",
   URL: "readonly",
   URLSearchParams: "readonly",
   __dirname: "readonly",
@@ -13,39 +15,54 @@ const nodeGlobals = {
   module: "readonly",
   process: "readonly",
   require: "readonly",
+  setImmediate: "readonly",
   setInterval: "readonly",
   setTimeout: "readonly",
   clearInterval: "readonly",
-  clearTimeout: "readonly"
+  clearTimeout: "readonly",
+  WebAssembly: "readonly",
+};
+
+const rules = {
+  "no-constant-condition": "error",
+  "no-duplicate-imports": "error",
+  "no-undef": "error",
+  "no-unreachable": "error",
+  "no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
 };
 
 module.exports = [
   {
     files: ["src/**/*.js", "scripts/**/*.js", "test/**/*.js"],
+    ignores: ["src/renderer/**"],
     languageOptions: { ecmaVersion: 2024, globals: nodeGlobals },
-    rules: {
-      "no-constant-condition": "error",
-      "no-duplicate-imports": "error",
-      "no-unreachable": "error",
-      "no-unused-vars": ["error", { argsIgnorePattern: "^_" }]
-    }
+    rules,
   },
   {
-    files: ["src/playlist-dialog.js", "src/renderer.js"],
+    files: ["src/renderer/**/*.js"],
     languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: "module",
       globals: {
-        ...nodeGlobals,
         Option: "readonly",
+        URL: "readonly",
+        clearInterval: "readonly",
+        clearTimeout: "readonly",
+        console: "readonly",
         document: "readonly",
-        window: "readonly"
-      }
-    }
+        setInterval: "readonly",
+        setTimeout: "readonly",
+        window: "readonly",
+      },
+    },
+    rules,
   },
   {
     files: ["browser-extension/**/*.js"],
     languageOptions: {
       ecmaVersion: 2024,
       globals: {
+        AbortSignal: "readonly",
         chrome: "readonly",
         clearTimeout: "readonly",
         document: "readonly",
@@ -56,15 +73,18 @@ module.exports = [
         performance: "readonly",
         setInterval: "readonly",
         setTimeout: "readonly",
+        TextDecoder: "readonly",
         URL: "readonly",
         fetch: "readonly",
-        window: "readonly"
-      }
+        window: "readonly",
+        XMLHttpRequest: "readonly",
+      },
     },
     rules: {
       "no-constant-condition": "error",
+      "no-undef": "error",
       "no-unreachable": "error",
-      "no-unused-vars": ["error", { argsIgnorePattern: "^_" }]
-    }
-  }
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
+    },
+  },
 ];
