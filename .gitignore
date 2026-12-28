@@ -9,6 +9,7 @@ test-results/
 *.log
 *.tmp
 *.working
+/*.tgz
 
 /.cache/
 /.electron/

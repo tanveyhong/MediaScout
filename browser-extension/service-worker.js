@@ -21,6 +21,7 @@ async function bridgeHeaders(contentType = false) {
   return {
     ...(contentType ? { "Content-Type": "application/json" } : {}),
     ...(code ? { "X-Media-Scout-Pairing": code } : {}),
+    "X-Media-Scout-Version": chrome.runtime.getManifest().version,
   };
 }
 
@@ -92,14 +93,6 @@ function preferredMediaUrl(tabId, fallback = "") {
 function looksLikeDouyinPageUrl(url) {
   try {
     return /(?:^|\.)douyin\.com$/i.test(new URL(url).hostname);
-  } catch {
-    return false;
-  }
-}
-
-function looksLikeReanimePageUrl(url) {
-  try {
-    return /(?:^|\.)reanime\.to$/i.test(new URL(url).hostname);
   } catch {
     return false;
   }
@@ -234,31 +227,33 @@ function pageKey(url, mediaUrl = "") {
   }
 }
 
-function supportedPage(url) {
-  try {
-    const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
-    return (
-      ["http:", "https:"].includes(parsed.protocol) ||
-      (["instagram.com", "www.instagram.com"].includes(host) &&
-        /^\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+\/?$/.test(parsed.pathname)) ||
-      (["bilibili.com", "www.bilibili.com"].includes(host) &&
-        /^\/video\/BV[A-Za-z0-9]+\/?$/i.test(parsed.pathname)) ||
-      (["douyin.com", "www.douyin.com"].includes(host) &&
-        /^\/video\/\d+\/?$/.test(parsed.pathname)) ||
-      (host === "v.douyin.com" &&
-        /^\/[A-Za-z0-9_-]+\/?$/.test(parsed.pathname)) ||
-      (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(host) &&
-        ((parsed.pathname === "/watch" &&
-          /^[A-Za-z0-9_-]{11}$/.test(parsed.searchParams.get("v") || "")) ||
-          /^\/shorts\/[A-Za-z0-9_-]{11}\/?$/.test(parsed.pathname))) ||
-      (host === "youtu.be" &&
-        /^\/[A-Za-z0-9_-]{11}\/?$/.test(parsed.pathname)) ||
-      looksLikeReanimePageUrl(url)
-    );
-  } catch {
-    return false;
-  }
+function isWebPage(url) {
+  return /^https?:\/\//i.test(url);
+}
+
+// Pages that Media Scout can resolve before anything has played on them.
+const RESOLVABLE_PAGES = [
+  /^(?:www\.)?instagram\.com\/(?:p|reel|reels|tv)\/[\w-]+/i,
+  /^(?:www\.)?bilibili\.com\/video\/BV[a-z0-9]+/i,
+  /^(?:www\.)?douyin\.com\/video\/\d+/i,
+  /^v\.douyin\.com\/[\w-]+/i,
+  /^(?:www\.|m\.)?youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/)[\w-]{11}/i,
+  /^youtu\.be\/[\w-]{11}/i,
+  /^(?:www\.)?reanime\.to\/watch\//i,
+  /^(?:www\.)?nnyy\.in\/dianying\/\d+\.html/i,
+  /^(?:[\w-]+\.)*archive\.org\/(?:details|download)\//i,
+  /^(?:[\w-]+\.)*(?:wikimedia|wikipedia)\.org\/wiki\/File:/i,
+];
+
+function resolvablePage(url, authorizedDomains = []) {
+  if (!isWebPage(url)) return false;
+  const { host, hostname, pathname, search } = new URL(url);
+  return (
+    RESOLVABLE_PAGES.some((page) => page.test(host + pathname + search)) ||
+    authorizedDomains.some(
+      (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
+    )
+  );
 }
 
 function browserSafe(url) {
@@ -275,7 +270,13 @@ function browserSafe(url) {
 }
 
 async function resolvePage(pageUrl, media = {}) {
-  if (!supportedPage(pageUrl)) return false;
+  if (!isWebPage(pageUrl)) return false;
+  // The app only hears about pages it can use, not everything that is visited.
+  if (!media.requested && !media.mediaUrl && !media.manifestText) {
+    const { authorizedDomains } =
+      await chrome.storage.local.get("authorizedDomains");
+    if (!resolvablePage(pageUrl, authorizedDomains)) return false;
+  }
   const key = pageKey(pageUrl, media.mediaUrl);
   const previous = sentKeys.get(key) || 0;
   if (Date.now() - previous < 30_000) return false;
@@ -386,6 +387,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ...payload,
         mediaCandidates: allCandidates,
         mediaUrl: networkMedia,
+        requested: true,
       }).catch(() => {});
     })();
     return true;
@@ -459,7 +461,7 @@ async function captureSupportedTab(tabId, tabUrl = "") {
   const tab = tabUrl
     ? { id: tabId, url: tabUrl }
     : await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab?.id || !supportedPage(tab.url || "")) return;
+  if (!tab?.id || !isWebPage(tab.url || "")) return;
   const payload = await chrome.tabs
     .sendMessage(tab.id, { type: "capture-now" })
     .catch(() => ({}));
@@ -479,7 +481,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
   if (
     (changeInfo.status === "complete" || typeof changeInfo.url === "string") &&
-    supportedPage(changeInfo.url || tab.url || "")
+    isWebPage(changeInfo.url || tab.url || "")
   ) {
     setTimeout(() => captureSupportedTab(tabId), 900);
   }
@@ -521,11 +523,12 @@ async function pollCommands() {
               ...payload,
               mediaCandidates: allCandidates,
               mediaUrl: networkMedia,
+              requested: true,
             });
           }
         } else if (
           command.type === "resolve-douyin-share" &&
-          supportedPage(command.url || "") &&
+          isWebPage(command.url || "") &&
           /(?:^|\.)douyin\.com$/i.test(new URL(command.url).hostname)
         ) {
           const [returnTab] = await chrome.tabs.query({
@@ -544,7 +547,10 @@ async function pollCommands() {
           }
         }
       }
-      await chrome.storage.local.set({ bridgeOnline: true });
+      await chrome.storage.local.set({
+        authorizedDomains: payload.authorizedDomains || [],
+        bridgeOnline: true,
+      });
     }
   } catch {
     await chrome.storage.local.set({ bridgeOnline: false });

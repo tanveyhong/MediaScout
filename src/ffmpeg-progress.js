@@ -1,5 +1,7 @@
 "use strict";
 
+const { eachLine } = require("./lines");
+
 // Makes ffmpeg write machine-readable progress to stdout.
 const PROGRESS_ARGUMENTS = Object.freeze(["-progress", "pipe:1", "-nostats"]);
 
@@ -9,16 +11,6 @@ function formatDuration(seconds) {
   const minutes = Math.floor(total / 60);
   const remaining = total % 60;
   return `${minutes}:${String(remaining).padStart(2, "0")}`;
-}
-
-function eachLine(stream, onLine) {
-  let pending = "";
-  stream?.setEncoding("utf8");
-  stream?.on("data", (chunk) => {
-    const lines = (pending + chunk).split(/\r?\n|\r/);
-    pending = lines.pop();
-    for (const line of lines) onLine(line);
-  });
 }
 
 function watchFfmpegProgress(child, onProgress) {

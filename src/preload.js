@@ -22,15 +22,11 @@ contextBridge.exposeInMainWorld("mediaScout", {
   validateNavigation: (url) => ipcRenderer.invoke("navigation:validate", url),
   resolvePage: (url) => ipcRenderer.invoke("page:resolve", url),
   copyMedia: (url) => ipcRenderer.invoke("media:copy", url),
-  downloadMedia: (url, audioUrl, title, pageUrl, subtitleUrl) =>
-    ipcRenderer.invoke(
-      "media:download",
-      url,
-      audioUrl,
-      title,
-      pageUrl,
-      subtitleUrl,
-    ),
+  downloadMedia: (request) => ipcRenderer.invoke("media:download", request),
+  downloadPlaylist: (request) =>
+    ipcRenderer.invoke("playlist:download", request),
+  retryDownload: (historyId) => ipcRenderer.invoke("history:retry", historyId),
+  cancelAllDownloads: () => ipcRenderer.invoke("downloads:cancel-all"),
   cancelDownload: (url) => ipcRenderer.invoke("media:cancel", url),
   togglePauseDownload: (url) => ipcRenderer.invoke("media:toggle-pause", url),
   prepareCompatiblePreview: (url, audioUrl) =>
@@ -52,6 +48,7 @@ contextBridge.exposeInMainWorld("mediaScout", {
   getRecoverableFiles: () => ipcRenderer.invoke("recovery:list"),
   removeRecoverableFile: (path) => ipcRenderer.invoke("recovery:remove", path),
   retryRecoverableFile: (path) => ipcRenderer.invoke("recovery:retry", path),
+  updateYtDlp: () => ipcRenderer.invoke("yt-dlp:update"),
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),

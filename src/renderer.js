@@ -96,6 +96,7 @@ const clearHistoryButton = document.querySelector("#clearHistoryButton");
 const diagnosticsContent = document.querySelector("#diagnosticsContent");
 const exportDiagnosticsButton = document.querySelector("#exportDiagnostics");
 const checkForUpdatesButton = document.querySelector("#checkForUpdates");
+const updateYtDlpButton = document.querySelector("#updateYtDlp");
 const downloadUpdateButton = document.querySelector("#downloadUpdate");
 const installUpdateButton = document.querySelector("#installUpdate");
 const updateStatusElement = document.querySelector("#updateStatus");
@@ -108,10 +109,12 @@ const connectionStatusText = document.querySelector("#connectionStatusText");
 const companionHealth = document.querySelector("#companionHealth");
 const resetPairingButton = document.querySelector("#resetPairing");
 const downloadQueueList = document.querySelector("#downloadQueueList");
+const cancelAllDownloadsButton = document.querySelector("#cancelAllDownloads");
 const pauseAllDownloadsButton = document.querySelector("#pauseAllDownloads");
 const preferenceInputs = {
   audioOnly: document.querySelector("#audioOnly"),
   authorizedDomains: document.querySelector("#authorizedDomains"),
+  autoUpdateYtDlp: document.querySelector("#autoUpdateYtDlp"),
   clipboardMonitoring: document.querySelector("#clipboardMonitoring"),
   closeBehavior: document.querySelector("#closeBehavior"),
   concurrentDownloads: document.querySelector("#concurrentDownloads"),
@@ -131,7 +134,7 @@ let activePreview = null;
 let previewCodecTimer;
 let previewCompatibilityAttempted = false;
 let previewFrameDecoded = false;
-let pendingRightsDownload = null;
+let pendingRights = null;
 let toastTimer;
 let historyEntries = [];
 let suggestedClipboardUrl = "";
@@ -142,6 +145,8 @@ const capturedMedia = new Map();
 const capturedInstagramPosts = new Map();
 const downloadViews = new Map();
 const progressSamples = new Map();
+// Shows the progress of the downloads listed in the library, by URL.
+const queueProgress = new Map();
 
 function updatePinState(pinned) {
   pinButton.classList.toggle("active", pinned);
@@ -162,11 +167,11 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 ** exponent).toFixed(exponent > 1 ? 1 : 0)} ${units[exponent]}`;
 }
 
-function showToast(message) {
+function showToast(message, duration = 2200) {
   clearTimeout(toastTimer);
   toast.textContent = message;
   toast.classList.add("visible");
-  toastTimer = setTimeout(() => toast.classList.remove("visible"), 2200);
+  toastTimer = setTimeout(() => toast.classList.remove("visible"), duration);
 }
 
 function registerDownloadView(url, update) {
@@ -178,36 +183,118 @@ function updateDownloadViews(url, state) {
   for (const update of downloadViews.get(url) || []) update(state);
 }
 
+// Runs an action that needs the rights confirmation, asking for it if needed.
+async function withRights(action, onDeclined = () => {}) {
+  const result = await action();
+  if (!result.needsPermission) return result;
+  return new Promise((resolve) => {
+    pendingRights = {
+      confirm: () => resolve(action()),
+      decline: () => {
+        onDeclined();
+        resolve(null);
+      },
+    };
+    rightsDialog.showModal();
+  });
+}
+
+const defaultSubtitle = (tracks = []) => {
+  const withUrl = tracks.filter((track) => track.url);
+  return (
+    withUrl.find((track) => track.default) ||
+    withUrl.find(
+      (track) =>
+        /^English\b/i.test(track.language || "") &&
+        !/Forced/i.test(track.language || ""),
+    ) ||
+    withUrl[0]
+  );
+};
+
+// The URL that the app reports this download's progress under.
+function downloadKey({ audioOnly, url }) {
+  if (!audioOnly) return url;
+  const key = new URL(url);
+  key.hash = "audio";
+  return key.href;
+}
+
 async function requestDownload(media, setDownloadState = () => {}) {
   if (
     currentPreferences.maxFileSizeMb &&
+    !media.audioOnly &&
     media.size > Number(currentPreferences.maxFileSizeMb) * 1024 * 1024
   ) {
     showToast("This file exceeds your configured size limit.");
     return;
   }
   setDownloadState({ mode: "preparing" });
-  const subtitle =
-    media.subtitles?.find((track) => track.default) ||
-    media.subtitles?.find(
-      (track) =>
-        /^English\b/i.test(track.language || "") &&
-        !/Forced/i.test(track.language || ""),
-    ) ||
-    media.subtitles?.[0];
-  const result = await window.mediaScout.downloadMedia(
-    media.url,
-    media.analysis?.audioUrl || "",
-    media.title || "",
-    media.pageUrl || "",
-    subtitle?.url || "",
+  const { subtitle } = media;
+  const result = await withRights(
+    () =>
+      window.mediaScout.downloadMedia({
+        audioOnly: media.audioOnly,
+        audioUrl: media.analysis?.audioUrl,
+        height: media.height,
+        pageUrl: media.pageUrl,
+        subtitle: subtitle?.code && {
+          auto: subtitle.auto,
+          code: subtitle.code,
+        },
+        subtitleUrl: subtitle?.url,
+        title: media.title,
+        url: media.url,
+      }),
+    () => setDownloadState({ mode: "idle" }),
   );
-  if (result.needsPermission) {
-    pendingRightsDownload = { media, setDownloadState };
-    rightsDialog.showModal();
-    return;
+  if (result && !result.ok) {
+    setDownloadState({ detail: result.message, mode: "error" });
   }
-  if (!result.ok) setDownloadState({ mode: "error" });
+}
+
+// Reports how a capture went, and opens any playlists for the user to pick from.
+async function showCaptureResults(results) {
+  const added = results.reduce((sum, item) => sum + (item.added || 0), 0);
+  const failed = results.filter((item) => !item.ok);
+  const playlists = results.filter((item) => item.playlist);
+  if (failed.length) {
+    const reason = failed[0].reason || "The page could not be read.";
+    showToast(
+      results.length === 1
+        ? reason
+        : `${added} added, ${failed.length} failed: ${reason}`,
+      6_000,
+    );
+  } else if (added) {
+    showToast(`${added} media item${added === 1 ? "" : "s"} added.`);
+  } else if (!playlists.length) {
+    showToast("Already on your shelf.");
+  }
+  for (const { playlist } of playlists) await savePlaylist(playlist);
+}
+
+async function savePlaylist(playlist) {
+  const picked = await window.pickFromPlaylist(playlist, {
+    audioOnly: currentPreferences.audioOnly,
+    sizeLimited: Boolean(currentPreferences.maxFileSizeMb),
+  });
+  if (!picked) return;
+  const result = await withRights(() =>
+    window.mediaScout.downloadPlaylist(picked),
+  );
+  if (!result?.ok) return;
+  await selectView("library");
+  showToast(
+    result.added
+      ? `${result.added} video${result.added === 1 ? "" : "s"} added to the queue.`
+      : "Those videos are already being downloaded.",
+  );
+}
+
+async function captureUrls(urls) {
+  const { results } = await window.mediaScout.batchCapture(urls);
+  await showCaptureResults(results);
 }
 
 function updateCount() {
@@ -260,23 +347,36 @@ function element(tag, text = "", className = "") {
 
 async function refreshConnectionStatus() {
   const status = await window.mediaScout.getExtensionStatus();
-  const message = status.connected
-    ? `Companion connected · ${status.appChannel === "local" ? "Local dev" : "Installed"}${status.manifestVersion ? ` · v${status.manifestVersion}` : ""}`
-    : status.bridgeOnline
-      ? "Extension not connected"
-      : "Companion bridge offline";
+  const message = status.extensionOutdated
+    ? "Extension out of date"
+    : status.connected
+      ? `Companion connected · ${status.appChannel === "local" ? "Local dev" : "Installed"}${status.manifestVersion ? ` · v${status.manifestVersion}` : ""}`
+      : status.bridgeOnline
+        ? "Extension not connected"
+        : "Companion bridge offline";
   connectionStatus.classList.toggle("connected", status.connected);
+  connectionStatus.classList.toggle("outdated", status.extensionOutdated);
   connectionStatusText.textContent = message;
-  companionHealth.textContent = status.extensionAvailable
-    ? message
-    : "The packaged companion is missing. Reinstall Media Scout.";
+  const howToUpdate =
+    `Your browser is running ${status.extensionVersion ? `v${status.extensionVersion}` : "an older version"} ` +
+    `of the extension, and this app comes with v${status.manifestVersion}. Open your browser's ` +
+    "extensions page and click Reload on Media Scout Companion. If this stays, load it again " +
+    "from the folder below.";
+  companionHealth.textContent = !status.extensionAvailable
+    ? "The packaged companion is missing. Reinstall Media Scout."
+    : status.extensionOutdated
+      ? howToUpdate
+      : message;
+  connectionStatus.title = status.extensionOutdated ? howToUpdate : "";
 }
 
 async function refreshDownloadQueue() {
   const queue = await window.mediaScout.getDownloadQueue();
   const jobs = [...queue.active, ...queue.queued];
   downloadQueueList.replaceChildren();
+  queueProgress.clear();
   pauseAllDownloadsButton.hidden = !queue.active.length;
+  cancelAllDownloadsButton.hidden = !jobs.length;
   jobs.forEach((job) => {
     const card = element("article", "", "history-card");
     const details = element("div");
@@ -285,8 +385,14 @@ async function refreshDownloadQueue() {
       element("small", job.state === "active" ? "Downloading" : "Queued"),
     );
     card.append(details);
-    if (job.state === "queued") {
-      const actions = element("div", "", "history-actions");
+    const actions = element("div", "", "history-actions");
+    const cancel = element("button", "Cancel", "quiet-button");
+    cancel.addEventListener("click", () =>
+      window.mediaScout.cancelDownload(job.url),
+    );
+    if (job.state === "active") {
+      queueProgress.set(job.url, details.lastChild);
+    } else {
       for (const direction of ["up", "down"]) {
         const button = element(
           "button",
@@ -299,8 +405,9 @@ async function refreshDownloadQueue() {
         });
         actions.append(button);
       }
-      card.append(actions);
     }
+    actions.append(cancel);
+    card.append(actions);
     downloadQueueList.append(card);
   });
 }
@@ -336,6 +443,19 @@ function renderHistory() {
       ),
       element("small", entry.pageUrl || entry.sourceUrl || ""),
     );
+    if (entry.state === "interrupted" && entry.reason) {
+      card.append(element("span", entry.reason, "failure-reason"));
+    }
+    if (entry.request) {
+      const again = element("button", "Try again", "primary-button");
+      again.addEventListener("click", async () => {
+        again.disabled = true;
+        const result = await window.mediaScout.retryDownload(entry.id);
+        if (!result.ok) showToast(result.message || "This can't be retried.");
+        await refreshDownloadQueue();
+      });
+      card.append(again);
+    }
     if (entry.path) {
       const open = element("button", "Open file", "primary-button");
       open.addEventListener("click", () =>
@@ -350,8 +470,8 @@ function renderHistory() {
     if (entry.pageUrl) {
       const retry = element("button", "Resolve again", "quiet-button");
       retry.addEventListener("click", async () => {
-        await window.mediaScout.resolvePage(entry.pageUrl);
         await selectView("browser");
+        await captureUrls([entry.pageUrl]);
       });
       card.append(retry);
     }
@@ -432,14 +552,7 @@ function openPreview(media) {
   audioPreviewWrap.style.display = isAudio ? "flex" : "none";
 
   const player = isAudio ? audioPreview : videoPreview;
-  const subtitle =
-    media.subtitles?.find((track) => track.default) ||
-    media.subtitles?.find(
-      (track) =>
-        /^English\b/i.test(track.language || "") &&
-        !/Forced/i.test(track.language || ""),
-    ) ||
-    media.subtitles?.[0];
+  const subtitle = media.subtitle || defaultSubtitle(media.subtitles);
   videoPreview.querySelectorAll("track").forEach((track) => track.remove());
   if (!isAudio && subtitle?.url) {
     const track = document.createElement("track");
@@ -507,6 +620,7 @@ function createMediaCard(media) {
   const thumbnail = fragment.querySelector(".media-thumbnail");
   const qualityControl = fragment.querySelector(".quality-control");
   const qualitySelect = fragment.querySelector(".quality-select");
+  const subtitleSelect = fragment.querySelector(".subtitle-select");
   const sizeElement = fragment.querySelector(".media-size");
   const downloadButton = fragment.querySelector(".download-button");
   const cancelDownloadButton = fragment.querySelector(".cancel-download");
@@ -519,14 +633,9 @@ function createMediaCard(media) {
   let variants = media.variants?.length
     ? media.variants
     : [qualityOption(media)];
-  if (currentPreferences.maxHeight) {
-    const limited = variants.filter(
-      (variant) =>
-        !variant.height ||
-        variant.height <= Number(currentPreferences.maxHeight),
-    );
-    if (limited.length) variants = limited;
-  }
+  const subtitleTracks = isAudio ? [] : media.subtitles || [];
+  let busy = false;
+  let qualityPicked = false;
   const setDownloadState = ({
     detail = "",
     mode = "idle",
@@ -534,11 +643,11 @@ function createMediaCard(media) {
   } = {}) => {
     card.dataset.downloadState = mode;
     downloadButton.disabled = ["preparing", "downloading"].includes(mode);
-    cancelDownloadButton.hidden = ![
-      "queued",
-      "preparing",
-      "downloading",
-    ].includes(mode);
+    // Cancel and Pause act on the selected quality, so it has to stay.
+    busy = ["queued", "preparing", "downloading"].includes(mode);
+    qualitySelect.disabled = busy;
+    subtitleSelect.disabled = busy || qualitySelect.value === "audio";
+    cancelDownloadButton.hidden = !busy;
     pauseDownloadButton.hidden = mode !== "downloading";
     downloadFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
     downloadPercent.textContent =
@@ -559,8 +668,9 @@ function createMediaCard(media) {
       downloadPercent.textContent = "100%";
       downloadFill.style.width = "100%";
     } else if (mode === "error") {
-      downloadLabel.textContent = "Retry";
-      downloadStatusLabel.textContent = "Download failed";
+      downloadLabel.textContent = "Try again";
+      downloadStatusLabel.textContent = detail || "Download failed";
+      downloadStatusLabel.title = downloadStatusLabel.textContent;
     } else {
       downloadLabel.textContent = "Save";
       downloadStatusLabel.textContent = "";
@@ -568,15 +678,49 @@ function createMediaCard(media) {
       downloadFill.style.width = "0%";
     }
   };
-  const selectedMedia = () => {
-    const variant = variants[Number(qualitySelect.value) || 0];
-    return { ...cardMedia, ...variant, variants };
+  // The one the resolver chose, unless the preferences rule it out.
+  const defaultQuality = () => {
+    if (currentPreferences.audioOnly && !isAudio) return "audio";
+    const chosen = variants.findIndex((variant) => variant.url === media.url);
+    const limit = Number(currentPreferences.maxHeight) || Infinity;
+    const fits = (variant) => (variant?.height || 0) <= limit;
+    if (chosen >= 0 && fits(variants[chosen])) return String(chosen);
+    return String(Math.max(variants.findIndex(fits), 0));
   };
+  const selectedMedia = () => {
+    const audioOnly = qualitySelect.value === "audio";
+    const variant =
+      variants[Number(audioOnly ? defaultVideo() : qualitySelect.value) || 0];
+    return {
+      ...cardMedia,
+      ...variant,
+      analysis: cardMedia.analysis && {
+        ...cardMedia.analysis,
+        ...variant.analysis,
+      },
+      audioOnly,
+      subtitle: audioOnly ? null : subtitleTracks[subtitleSelect.value],
+      variants,
+    };
+  };
+  const defaultVideo = () =>
+    Math.max(
+      variants.findIndex((variant) => variant.url === media.url),
+      0,
+    );
   const updateVariantDetails = () => {
     const selected = selectedMedia();
-    sizeElement.textContent = formatBytes(selected.size);
+    sizeElement.textContent = selected.audioOnly
+      ? "MP3"
+      : formatBytes(selected.size);
+    subtitleSelect.disabled = selected.audioOnly;
+    if (selected.analysis?.videoCodec) showCodec(selected.analysis);
   };
-  const setVariants = (nextVariants, selectedUrl = "") => {
+  const sourceElement = fragment.querySelector(".media-source");
+  function showCodec({ height, videoCodec }) {
+    sourceElement.textContent = `${videoCodec.split(".")[0].toUpperCase()}${height ? ` · ${height}p` : ""}`;
+  }
+  const setVariants = (nextVariants, selected = "") => {
     variants = nextVariants;
     qualitySelect.replaceChildren();
     variants.forEach((variant, index) => {
@@ -585,12 +729,30 @@ function createMediaCard(media) {
       option.textContent = variant.label || `Option ${index + 1}`;
       qualitySelect.append(option);
       registerDownloadView(variant.url, setDownloadState);
+      if (!isAudio) {
+        registerDownloadView(
+          downloadKey({ audioOnly: true, url: variant.url }),
+          setDownloadState,
+        );
+      }
     });
-    qualityControl.classList.toggle("single-quality", variants.length === 1);
-    const selectedIndex = variants.findIndex(
-      (variant) => variant.url === selectedUrl,
+    if (!isAudio) {
+      const option = document.createElement("option");
+      option.value = "audio";
+      option.textContent = "Audio only (MP3)";
+      qualitySelect.append(option);
+    }
+    qualityControl.classList.toggle(
+      "single-quality",
+      qualitySelect.options.length === 1,
     );
-    qualitySelect.value = String(selectedIndex < 0 ? 0 : selectedIndex);
+    const kept = variants.findIndex((variant) => variant.url === selected);
+    qualitySelect.value =
+      selected === "audio"
+        ? "audio"
+        : qualityPicked && kept >= 0
+          ? String(kept)
+          : defaultQuality();
     updateVariantDetails();
   };
   function qualityOption(item) {
@@ -614,19 +776,12 @@ function createMediaCard(media) {
       ).values(),
     ].sort((left, right) => (right.height || 0) - (left.height || 0));
   const mergeDetectedMedia = (nextMedia) => {
-    const selectedUrl = selectedMedia().url;
-    let mergedVariants = orderedQualityOptions([
+    const selected =
+      qualitySelect.value === "audio" ? "audio" : selectedMedia().url;
+    const mergedVariants = orderedQualityOptions([
       ...variants,
       ...toQualityOptions(nextMedia),
     ]);
-    if (currentPreferences.maxHeight) {
-      const limited = mergedVariants.filter(
-        (variant) =>
-          !variant.height ||
-          variant.height <= Number(currentPreferences.maxHeight),
-      );
-      if (limited.length) mergedVariants = limited;
-    }
     cardMedia = {
       ...cardMedia,
       variants: mergedVariants,
@@ -634,11 +789,31 @@ function createMediaCard(media) {
     };
     capturedMedia.set(card.dataset.mediaUrl, cardMedia);
     capturedMedia.set(nextMedia.url, cardMedia);
-    setVariants(mergedVariants, selectedUrl);
+    setVariants(mergedVariants, qualityPicked ? selected : "");
   };
   card.mergeDetectedMedia = mergeDetectedMedia;
-  setVariants(variants, media.url);
-  qualitySelect.addEventListener("change", updateVariantDetails);
+  card.selectedMedia = selectedMedia;
+  card.setDownloadState = setDownloadState;
+  // Follows a changed preference, unless a quality was picked for this one.
+  card.applyPreferences = () => {
+    if (!qualityPicked && !busy) setVariants(variants);
+  };
+  if (subtitleTracks.length) {
+    subtitleSelect.hidden = false;
+    subtitleSelect.append(new Option("No subtitles", ""));
+    subtitleTracks.forEach((track, index) =>
+      subtitleSelect.append(
+        new Option(track.language || `Subtitles ${index + 1}`, String(index)),
+      ),
+    );
+    const index = subtitleTracks.indexOf(defaultSubtitle(subtitleTracks));
+    subtitleSelect.value = index < 0 ? "" : String(index);
+  }
+  setVariants(variants);
+  qualitySelect.addEventListener("change", () => {
+    qualityPicked = true;
+    updateVariantDetails();
+  });
   card.classList.toggle("is-audio", isAudio);
   if (media.thumbnail) {
     thumbnail.addEventListener("load", () =>
@@ -687,21 +862,20 @@ function createMediaCard(media) {
   fragment.querySelector(".media-host").textContent =
     media.title || media.hostname;
   fragment.querySelector(".media-host").title = media.title || media.hostname;
-  sizeElement.textContent = formatBytes(media.size);
-  const analysis = media.analysis;
-  fragment.querySelector(".media-source").textContent = analysis?.videoCodec
-    ? `${analysis.videoCodec.toUpperCase()}${analysis.height ? ` · ${analysis.height}p` : ""}`
-    : media.source || media.pageHost || "Direct source";
+  if (!media.analysis?.videoCodec) {
+    sourceElement.textContent =
+      media.source || media.pageHost || "Direct source";
+  }
   previewTile.addEventListener("click", () => openPreview(selectedMedia()));
   downloadButton.addEventListener("click", () =>
     requestDownload(selectedMedia(), setDownloadState),
   );
   cancelDownloadButton.addEventListener("click", () =>
-    window.mediaScout.cancelDownload(selectedMedia().url),
+    window.mediaScout.cancelDownload(downloadKey(selectedMedia())),
   );
   pauseDownloadButton.addEventListener("click", async () => {
     const result = await window.mediaScout.togglePauseDownload(
-      selectedMedia().url,
+      downloadKey(selectedMedia()),
     );
     if (!result.ok) {
       showToast(result.message);
@@ -756,7 +930,9 @@ for (const [key, input] of Object.entries(preferenceInputs)) {
             )
           ? input.value
           : Number(input.value);
-    await window.mediaScout.updatePreferences({ [key]: value });
+    const result = await window.mediaScout.updatePreferences({ [key]: value });
+    currentPreferences = result.preferences;
+    for (const card of resultsList.children) card.applyPreferences();
     showToast("Preference saved.");
   });
 }
@@ -780,16 +956,51 @@ batchCaptureButton.addEventListener("click", async () => {
     .filter(Boolean);
   if (!urls.length) return;
   batchCaptureButton.disabled = true;
-  const result = await window.mediaScout.batchCapture(urls);
-  batchCaptureButton.disabled = false;
+  batchCaptureButton.textContent = "Adding…";
   batchUrls.value = "";
-  const added = result.results.reduce(
-    (sum, item) => sum + (item.added || 0),
-    0,
-  );
-  showToast(
-    `Batch complete: ${added} media item${added === 1 ? "" : "s"} added.`,
-  );
+  try {
+    await captureUrls(urls);
+  } finally {
+    batchCaptureButton.disabled = false;
+    batchCaptureButton.textContent = "Add";
+  }
+});
+
+function droppedUrls(transfer) {
+  const text = ["text/uri-list", "text/plain"]
+    .map((type) => transfer.getData(type))
+    .join("\n");
+  return [...new Set(text.match(/https?:\/\/[^\s<>"]+/gi) || [])];
+}
+
+let dropTimer;
+document.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  const types = event.dataTransfer.types;
+  const isLink =
+    types.includes("text/uri-list") || types.includes("text/plain");
+  event.dataTransfer.dropEffect = isLink ? "copy" : "none";
+  document.body.classList.toggle("dropping", isLink);
+  // Fires all the time during a drag, but nothing reliable says that it left.
+  clearTimeout(dropTimer);
+  dropTimer = setTimeout(() => document.body.classList.remove("dropping"), 300);
+});
+document.addEventListener("drop", async (event) => {
+  event.preventDefault();
+  document.body.classList.remove("dropping");
+  const urls = droppedUrls(event.dataTransfer);
+  if (!urls.length) {
+    showToast("Drop a web link to capture it.");
+    return;
+  }
+  await selectView("browser");
+  showToast(`Looking up ${urls.length} link${urls.length === 1 ? "" : "s"}…`);
+  await captureUrls(urls);
+});
+
+cancelAllDownloadsButton.addEventListener("click", async () => {
+  await window.mediaScout.cancelAllDownloads();
+  await refreshDownloadQueue();
 });
 
 historySearch.addEventListener("input", renderHistory);
@@ -806,6 +1017,20 @@ exportDiagnosticsButton.addEventListener("click", async () => {
 checkForUpdatesButton.addEventListener("click", async () => {
   const result = await window.mediaScout.checkForUpdates();
   if (!result.ok) showToast(result.message);
+});
+updateYtDlpButton.addEventListener("click", async () => {
+  updateYtDlpButton.disabled = true;
+  showToast("Checking for a newer video extractor…");
+  const result = await window.mediaScout.updateYtDlp();
+  updateYtDlpButton.disabled = false;
+  showToast(
+    !result.ok
+      ? "The video extractor could not be updated."
+      : result.updated
+        ? `Video extractor updated to ${result.version}.`
+        : `Video extractor ${result.version} is up to date.`,
+  );
+  await refreshDiagnostics();
 });
 downloadUpdateButton.addEventListener("click", () =>
   window.mediaScout.downloadUpdate(),
@@ -881,12 +1106,10 @@ clearPrivateDataButton.addEventListener("click", async () => {
   showToast("Local private data cleared.");
 });
 acceptClipboardButton.addEventListener("click", async () => {
-  if (clipboardInbox.length) {
-    await window.mediaScout.batchCapture(clipboardInbox.splice(0));
-  } else if (suggestedClipboardUrl) {
-    await window.mediaScout.resolvePage(suggestedClipboardUrl);
-  }
   clipboardSuggestion.hidden = true;
+  await captureUrls(
+    clipboardInbox.length ? clipboardInbox.splice(0) : [suggestedClipboardUrl],
+  );
 });
 dismissClipboardButton.addEventListener("click", () => {
   clipboardSuggestion.hidden = true;
@@ -1043,9 +1266,9 @@ previewDownloadButton.addEventListener("click", async () => {
 });
 
 cancelRightsButton.addEventListener("click", () => {
-  pendingRightsDownload?.setDownloadState({ mode: "idle" });
-  pendingRightsDownload = null;
   rightsDialog.close();
+  pendingRights?.decline();
+  pendingRights = null;
 });
 
 rightsDialog.addEventListener("cancel", (event) => {
@@ -1054,15 +1277,15 @@ rightsDialog.addEventListener("cancel", (event) => {
 });
 
 confirmRightsButton.addEventListener("click", async () => {
-  if (!pendingRightsDownload) return;
+  if (!pendingRights) return;
   confirmRightsButton.disabled = true;
   await window.mediaScout.confirmDownloadRights();
   downloadRightsConfirmed = true;
-  const pending = pendingRightsDownload;
-  pendingRightsDownload = null;
   rightsDialog.close();
   confirmRightsButton.disabled = false;
-  await requestDownload(pending.media, pending.setDownloadState);
+  const { confirm } = pendingRights;
+  pendingRights = null;
+  confirm();
 });
 
 function resetCaptureShelf() {
@@ -1125,15 +1348,15 @@ selectAllMediaButton.addEventListener("click", () => {
 saveSelectedMediaButton.addEventListener("click", async () => {
   const selected = [
     ...resultsList.querySelectorAll(".media-selection:checked"),
-  ].map((checkbox) =>
-    capturedMedia.get(checkbox.closest(".media-card").dataset.mediaUrl),
-  );
+  ].map((checkbox) => checkbox.closest(".media-card"));
   if (!selected.length) return showToast("Select at least one captured item.");
   if (!downloadRightsConfirmed) {
     showToast("Save one item first to confirm download rights.");
     return;
   }
-  for (const media of selected) await requestDownload(media);
+  for (const card of selected) {
+    await requestDownload(card.selectedMedia(), card.setDownloadState);
+  }
   showToast(`Queued ${selected.length} selected item(s).`);
 });
 
@@ -1218,19 +1441,33 @@ window.mediaScout.onDownloadProgress((download) => {
     });
   }
   updateDownloadViews(download.url, { detail, mode: "downloading", percent });
+  const status = queueProgress.get(download.url);
+  if (status) {
+    status.textContent = [
+      "Downloading",
+      percent && `${Math.round(percent)}%`,
+      detail,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
 });
 window.mediaScout.onDownloadFinished((download) => {
   if (document.querySelector("#libraryView.active")) refreshHistory();
   setTimeout(refreshQueueIfVisible, 200);
   const modes = { cancelled: "idle", completed: "saved" };
   updateDownloadViews(download.url, {
+    detail: download.reason,
     mode: modes[download.state] || "error",
     percent: download.state === "completed" ? 100 : 0,
   });
   showToast(
     download.state === "completed"
       ? `Saved ${download.filename}`
-      : `Download ${download.state}.`,
+      : download.state === "cancelled"
+        ? "Download cancelled."
+        : download.reason || "Download failed.",
+    download.reason ? 5_000 : undefined,
   );
 });
 

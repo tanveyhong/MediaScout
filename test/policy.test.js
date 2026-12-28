@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { classifyMedia, parseHttpUrl } = require("../src/policy");
+const { classifyMedia, displayMime, parseHttpUrl } = require("../src/policy");
 
 test("accepts direct HTTP media without provider exclusion rules", () => {
   const result = classifyMedia("https://media.example/video.mp4", "video/mp4");
@@ -49,4 +49,13 @@ test("accepts signed multi-variant HLS CDN URLs", () => {
   assert.equal(result.allowed, true);
   assert.equal(result.extension, ".m3u8");
   assert.equal(result.isHls, true);
+});
+
+test("gives a type to media links that say nothing about theirs", () => {
+  // Links like YouTube's are no plain media files, so they have no MIME type.
+  const url = "https://cdn.example/videoplayback?id=1";
+  assert.equal(classifyMedia(url).mime, undefined);
+  assert.equal(displayMime(url, classifyMedia(url)), "video/unknown");
+  assert.equal(displayMime("https://cdn.example/a.mp3"), "audio/unknown");
+  assert.equal(displayMime(url, { mime: "video/webm" }), "video/webm");
 });

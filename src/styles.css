@@ -662,7 +662,13 @@ h2 {
 }
 
 .quality-control {
+  display: grid;
   min-width: 0;
+  gap: 4px;
+}
+
+.quality-control:has(.subtitle-select:not([hidden])) .quality-select {
+  height: 26px;
 }
 
 .quality-select {
@@ -1872,4 +1878,107 @@ body {
 
 #updateButton[hidden] {
   display: none;
+}
+
+.status-pill.outdated .status-dot {
+  background: #f0b35a;
+}
+
+.history-card .failure-reason {
+  color: #ff9aa4;
+}
+
+.playlist-dialog {
+  width: min(620px, calc(100vw - 36px));
+  max-height: calc(100vh - 48px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  color: var(--text);
+  background: var(--surface);
+}
+
+.playlist-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.playlist-dialog::backdrop {
+  background: rgb(10 7 9 / 75%);
+}
+
+.playlist-dialog h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.playlist-dialog p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.playlist-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.playlist-options label,
+.playlist-entries label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.playlist-options .quality-select {
+  width: 190px;
+}
+
+.playlist-entries {
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.playlist-entries label {
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.playlist-entries label:hover {
+  background: var(--surface-2);
+}
+
+.playlist-entries span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playlist-entries small {
+  color: var(--muted);
+}
+
+.playlist-dialog .rights-actions {
+  margin-top: 0;
+}
+
+body.dropping::after {
+  position: fixed;
+  z-index: 100;
+  display: grid;
+  border: 2px dashed var(--accent);
+  background: rgb(10 7 9 / 75%);
+  content: "Drop links to capture them";
+  font-size: 18px;
+  font-weight: 600;
+  inset: 8px;
+  pointer-events: none;
+  place-items: center;
 }

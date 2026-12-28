@@ -1,4 +1,4 @@
-# Media Scout 0.5
+# Media Scout
 
 Media Scout is a Windows desktop MVP that resolves supported public post URLs into complete
 media files. It is intended for media the user owns, public-domain media, or sources whose
@@ -9,13 +9,18 @@ audio/video preview before its link is copied or the file is saved.
 
 ## Features
 
-- Two-slot download queue with cancellation, supported direct-download pausing, progress,
-  completion notifications, and persistent history.
-- Batch URL capture, optional clipboard suggestions, quality/codec/file-size preferences,
-  and audio-only YouTube downloads.
+- Download queue with cancellation, supported direct-download pausing, automatic
+  reconnection, progress, completion notifications, and persistent history.
+- YouTube playlists and channels: paste the link and pick which videos to save.
+- Quality, audio-only and subtitle choices for each video.
+- Expired media links are refreshed from their page, and failed downloads say why and can be
+  tried again.
+- Batch URL capture by pasting or dropping links, optional clipboard suggestions, quality/codec/file-size preferences,
+  and audio-only (MP3) downloads.
 - One-click pairing: the companion asks, and you approve it in the desktop app.
+- A warning when the browser extension is older than the app.
 - Persistent pairing with live companion health, repair, and credential reset controls.
-- Restorable download queue with configurable concurrency, extractor bandwidth limits,
+- Restorable download queue with configurable concurrency, per-download speed limits,
   bulk capture actions, filename templates, and content-fingerprint duplicate warnings.
 - Optional system-tray background mode and launch-with-Windows support.
 - Store-ready browser companion ZIP packaging and automated Electron restart smoke tests.
@@ -23,7 +28,8 @@ audio/video preview before its link is copied or the file is saved.
   public `nnyy.in` movie pages, and metadata-only resolution on explicitly
   authorized user-owned domains.
 - Local diagnostics, sanitized rotating logs, incomplete-download cleanup, and privacy controls.
-- Packaged-build update checks backed by GitHub Releases.
+- Packaged-build update checks backed by GitHub Releases, and daily updates of the bundled
+  yt-dlp extractor between releases (optional, checked against yt-dlp's published checksums).
 
 ## Safety boundaries
 
@@ -60,12 +66,13 @@ browser:
 1. Open `edge://extensions` or `chrome://extensions`.
 2. Enable Developer mode.
 3. Choose **Load unpacked**.
-4. Select `C:\Projects\MediaScout\browser-extension`.
+4. Select the `browser-extension` folder of this repository.
 5. Open the companion popup, click **Connect**, then click **Allow** in Media Scout.
 6. Keep Media Scout open and play a supported public video.
 
-The companion sends the public page URL—not browser cookies or media fragments—to the local
-resolver. Complete results appear in the Capture shelf and Captures library. Private posts,
+The companion sends a page to the local resolver only when media is found on it, when it is a
+supported page or on one of your authorized domains, or when you ask for a capture. It sends the
+page URL, title, thumbnail and media links—never browser cookies. Complete results appear in the Capture shelf and Captures library. Private posts,
 login-only content and DRM-protected media remain unsupported.
 
 ## Additional authorized sources
