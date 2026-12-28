@@ -37,6 +37,13 @@ function parseHttpUrl(value) {
   }
 }
 
+function isAudioUrl(url) {
+  const parsed = parseHttpUrl(url);
+  return Boolean(
+    parsed && /\.(?:aac|flac|m4a|mp3|oga|ogg|opus|wav)$/i.test(parsed.pathname),
+  );
+}
+
 function extensionFromPath(pathname) {
   const lower = String(pathname || "").toLowerCase();
   return (
@@ -97,9 +104,17 @@ function classifyMedia(url, contentType = "") {
   };
 }
 
+// Always gives one, also for a media link that says nothing about its type.
+function displayMime(url, { mime } = {}) {
+  if (mime && mime !== "unknown") return mime;
+  return isAudioUrl(url) ? "audio/unknown" : "video/unknown";
+}
+
 module.exports = {
   DIRECT_MEDIA_EXTENSIONS,
   classifyMedia,
+  displayMime,
+  isAudioUrl,
   normalizeMime,
   parseHttpUrl,
 };

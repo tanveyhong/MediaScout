@@ -76,6 +76,12 @@ function showConnection({ connected, detail, canConnect }) {
   clientInfo.textContent = detail;
 }
 
+function isOlder(version, other) {
+  return (
+    Boolean(other) && version.localeCompare(other, "en", { numeric: true }) < 0
+  );
+}
+
 async function selectClient(port) {
   const code = pairingCodes[String(port)] || (port === 48731 ? activeCode : "");
   await chrome.storage.local.set({ bridgePort: port });
@@ -88,12 +94,15 @@ async function selectClient(port) {
     const connected = response.ok && payload.paired;
     const version = payload.appVersion ? ` · v${payload.appVersion}` : "";
     showStatus(connected, connected ? "Connected" : "Not connected");
+    const extensionVersion = chrome.runtime.getManifest().version;
     showConnection({
       canConnect: !connected,
       connected,
-      detail: connected
-        ? `Media Scout${version}. Play a video to capture it.`
-        : "Click Connect, then Allow in Media Scout.",
+      detail: !connected
+        ? "Click Connect, then Allow in Media Scout."
+        : isOlder(extensionVersion, payload.appVersion)
+          ? `This extension (v${extensionVersion}) is older than Media Scout${version}. Reload it on your browser's extensions page.`
+          : `Media Scout${version}. Play a video to capture it.`,
     });
     return connected;
   } catch {

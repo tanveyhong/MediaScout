@@ -3,8 +3,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { spawn } = require("node:child_process");
-const { pathToFileURL } = require("node:url");
 const { unpackedBinaryPath } = require("./binary-path");
 const ffmpegPath = unpackedBinaryPath(require("ffmpeg-static"));
 const {
@@ -23,31 +21,27 @@ const {
   Tray,
 } = require("electron");
 const { AppData } = require("./app-data");
-const { cancelChild, cancelChildrenNow } = require("./child-tree");
+const { cancelChild, ChildProcesses } = require("./child-tree");
 const { BatteryPause, resumeWhenInterrupted } = require("./download-item");
-const {
-  PROGRESS_ARGUMENTS,
-  watchFfmpegProgress,
-} = require("./ffmpeg-progress");
-const {
-  isWorkingFile,
-  removeWorkingFiles,
-  removeWorkingFilesNow,
-} = require("./working-files");
+const { DownloadQueue } = require("./download-queue");
+const { createDownloadRunner } = require("./download-runner");
+const { createDownloader } = require("./downloader");
+const { mapLimit } = require("./concurrency");
+const { directFailureReason, failureReason } = require("./failure-reason");
+const { linksOf, withFreshLinks } = require("./fresh-links");
+const { listPlaylist, normalizePlaylistUrl } = require("./playlists");
+const { compareVersions } = require("./versions");
+const { availablePath } = require("./filenames");
+const { createMediaSource } = require("./media-source");
+const { createPreviews } = require("./previews");
+const { takeScreenshotIfAsked } = require("./screenshot-mode");
+const { isWorkingFile, removeWorkingFilesNow } = require("./working-files");
+const { BUNDLED_YT_DLP_PATH } = require("./yt-dlp");
+const { YtDlpUpdater } = require("./yt-dlp-updater");
 const { configureUpdates } = require("./update-service");
-const { classifyMedia, parseHttpUrl } = require("./policy");
-const {
-  ffmpegInput,
-  needsBoundedRanges,
-  refererFor,
-  USER_AGENT,
-} = require("./media-headers");
-const { hasMediaData } = require("./media-check");
+const { classifyMedia, displayMime, parseHttpUrl } = require("./policy");
+const { refererFor, USER_AGENT } = require("./media-headers");
 const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
-const {
-  createAnonymousDouyinSession,
-  isDouyinVideoUrl,
-} = require("./douyin-session");
 const { DEFAULT_BRIDGE_PORT, startCaptureBridge } = require("./capture-bridge");
 
 const MEDIA_PARTITION = "persist:media-scout";
@@ -82,6 +76,7 @@ let lastClipboardText = "";
 const DEFAULT_PREFERENCES = Object.freeze({
   audioOnly: false,
   authorizedDomains: "",
+  autoUpdateYtDlp: true,
   clipboardMonitoring: false,
   closeBehavior: "quit",
   concurrentDownloads: 2,
@@ -98,30 +93,51 @@ let preferences = { ...DEFAULT_PREFERENCES };
 let lastResolverError = "";
 const recoverableFiles = [];
 const completedDownloadPaths = new Set();
-const activeChildren = new Set();
+const children = new ChildProcesses((details) => {
+  console.error("[media-scout] child process failed", details);
+  appData?.log("error", "child-process-failed", details);
+});
 const activeDownloadHandles = new Map();
 const batteryPause = new BatteryPause();
-const activeQueueJobs = new Map();
 const pendingDownloadResolvers = new Map();
-const downloadQueue = [];
-let runningQueuedDownloads = 0;
 let runningOnBattery = false;
 const pendingDownloadMetadata = new Map();
 const detectedUrls = new Set();
 const detectedKeys = new Set();
 const detectedHlsUrls = new Set();
 const mediaReferers = new Map();
-const previewConversions = new Map();
-const ytDlpPath = unpackedBinaryPath(
-  path.join(
-    path.dirname(require.resolve("@distube/yt-dlp")),
-    "..",
-    "bin",
-    process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp",
-  ),
-);
+let downloadQueue;
+let ytDlpUpdater;
+let ytDlpTimer;
+const mediaSource = createMediaSource({
+  getBridge: () => captureBridge,
+  getPreferences: () => preferences,
+});
+const downloader = createDownloader({
+  ffmpegPath,
+  getDirectory: () => downloadDirectory,
+  getPreferences: () => preferences,
+  handles: activeDownloadHandles,
+  log: (...args) => appData?.log(...args),
+  mediaSource,
+  send,
+  spawnChild: (...args) => children.spawn(...args),
+});
+const runDownload = createDownloadRunner({
+  attempt: attemptDownload,
+  handles: activeDownloadHandles,
+  isClosing: () => appClosing,
+  onFinished: finishDownload,
+  refresh: (descriptor) =>
+    withFreshLinks(descriptor, (pageUrl, maxHeight) =>
+      resolvePage(pageUrl, maxHeight ? { maxHeight } : {}),
+    ),
+  send,
+});
+let previews;
 
-if (!app.isPackaged) {
+// Tests pass their own profile folder.
+if (!app.isPackaged && !app.commandLine.hasSwitch("user-data-dir")) {
   app.setPath(
     "userData",
     path.join(app.getPath("appData"), `${APP_NAME} Local`),
@@ -129,6 +145,14 @@ if (!app.isPackaged) {
 }
 app.setName(app.isPackaged ? APP_NAME : `${APP_NAME} Local`);
 app.setAppUserModelId(app.isPackaged ? APP_ID : `${APP_ID}.local`);
+
+// A second copy would run the same saved queue. Opening the app again shows the
+// first one instead. exit() skips before-quit, which would save an empty queue.
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) app.exit(0);
+app.on("second-instance", () => {
+  if (app.isReady()) showMainWindow();
+});
 
 function loadAppIcon() {
   const icon = nativeImage.createFromPath(APP_ICON_PATH);
@@ -140,10 +164,6 @@ function loadAppIcon() {
 
 function settingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
-}
-
-function queueStatePath() {
-  return path.join(app.getPath("userData"), "download-queue.json");
 }
 
 function extensionDirectory() {
@@ -229,24 +249,16 @@ function saveSettings() {
   );
 }
 
-function saveQueueState() {
-  const descriptors = [...activeQueueJobs.values(), ...downloadQueue]
-    .map((job) => job.descriptor)
-    .filter(Boolean);
-  fs.mkdirSync(path.dirname(queueStatePath()), { recursive: true });
-  fs.writeFileSync(queueStatePath(), JSON.stringify(descriptors, null, 2));
-}
-
-function finishHistory({
-  filename,
-  outputPath,
-  pageUrl = "",
-  size = 0,
-  sourceUrl = "",
-  state,
-  title = "",
-}) {
+function finishDownload(
+  descriptor,
+  { filename = "", outputPath = "", reason, state },
+) {
+  const { pageUrl = "", title = "", url } = descriptor;
+  let size = 0;
   let fingerprint = "";
+  if (state === "completed") {
+    completedDownloadPaths.add(path.resolve(outputPath));
+  }
   if (state === "completed" && outputPath && fs.existsSync(outputPath)) {
     try {
       const stats = fs.statSync(outputPath);
@@ -286,16 +298,27 @@ function finishHistory({
     id: crypto.randomUUID(),
     pageUrl,
     path: state === "completed" ? outputPath : "",
+    reason: reason?.message || "",
+    // What "Try again" needs.
+    request: state === "completed" ? undefined : descriptor,
     size,
-    sourceUrl,
+    sourceUrl: linksOf(descriptor).url,
     state,
     title,
+  });
+  send("download:finished", {
+    filename,
+    path: state === "completed" ? outputPath : "",
+    reason: reason?.message || "",
+    state,
+    url,
   });
   appData?.log(
     state === "interrupted" ? "error" : "info",
     "download-finished",
     {
       filename,
+      reason: reason?.code,
       state,
     },
   );
@@ -308,258 +331,44 @@ function finishHistory({
       body:
         state === "completed"
           ? `${filename} was saved successfully.`
-          : `${filename} could not be saved.`,
+          : `${filename || title || "A file"}: ${reason?.message}`,
       title: state === "completed" ? "Download complete" : "Download failed",
     }).show();
   }
 }
 
-function availableDownloadPath(filename) {
-  const safeFilename = path.basename(filename);
-  const parsed = path.parse(safeFilename);
-  let candidate = path.join(downloadDirectory, safeFilename);
-  let suffix = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(
-      downloadDirectory,
-      `${parsed.name} (${suffix})${parsed.ext}`,
-    );
-    suffix += 1;
-  }
-  return candidate;
-}
-
-function downloadFilename(title = "", extension = ".mp4", pageUrl = "") {
-  let platform = "media";
-  try {
-    platform = new URL(pageUrl).hostname.replace(/^www\./, "").split(".")[0];
-  } catch {
-    platform = "media";
-  }
-  const rendered = String(preferences.filenameTemplate || "{title}")
-    .replaceAll("{title}", title || "Media Scout media")
-    .replaceAll("{platform}", platform)
-    .replaceAll("{creator}", "unknown")
-    .replaceAll("{date}", new Date().toISOString().slice(0, 10));
-  const safeTitle = rendered
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 100);
-  return `${safeTitle || "Media Scout media"}${extension}`;
-}
-
-function downloadTask(descriptor) {
-  if (descriptor.type === "youtube") {
-    return () =>
-      downloadYouTubePage(descriptor.pageUrl, descriptor.title, descriptor.url);
-  }
-  if (descriptor.type === "douyin") {
-    return () =>
-      downloadDouyinPage(descriptor.pageUrl, descriptor.title, descriptor.url);
-  }
-  if (descriptor.type === "merge") {
-    return () =>
-      mergeMediaDownload(
-        descriptor.url,
-        descriptor.audioUrl,
-        descriptor.title,
-        descriptor.pageUrl,
-      );
-  }
-  if (descriptor.type === "hls") {
-    return () =>
-      downloadHlsPlaylist(
-        descriptor.url,
-        descriptor.title,
-        descriptor.pageUrl,
-        descriptor.subtitleUrl,
-      );
-  }
-  return async () => {
-    const requestUrl = await directRequestUrl(descriptor);
-    return new Promise((resolve) => {
-      pendingDownloadMetadata.set(requestUrl, {
-        pageUrl: descriptor.pageUrl,
-        title: descriptor.title,
-        url: descriptor.url,
-      });
-      pendingDownloadResolvers.set(requestUrl, resolve);
-      session.fromPartition(MEDIA_PARTITION).downloadURL(requestUrl);
-    });
-  };
-}
-
-// Chromium drops a Referer set on a download, so media that needs one is fetched
-// through the capture bridge's local proxy, which adds it.
-async function directRequestUrl({ pageUrl, url }) {
-  const referer = refererFor(pageUrl);
-  const target = new URL(url);
-  if (
-    !referer ||
-    !captureBridge ||
-    target.host === `127.0.0.1:${BRIDGE_PORT}`
-  ) {
-    return url;
-  }
-  if (!captureBridge.listening) {
-    await new Promise((resolve) => captureBridge.once("listening", resolve));
-  }
-  return captureBridge.proxyMedia(url, referer, path.basename(target.pathname));
-}
-
-async function ffmpegSourceUrl(url, referer) {
-  return needsBoundedRanges(referer)
-    ? directRequestUrl({ pageUrl: referer, url })
-    : url;
-}
-
-function enqueueDownload(url, task, details = {}) {
-  // Downloads are tracked by URL, so a second one would orphan the first.
-  const isSameUrl = (job) => job.url === url;
-  const queuedIndex = downloadQueue.findIndex(isSameUrl);
-  const existing =
-    downloadQueue[queuedIndex] || [...activeQueueJobs.values()].find(isSameUrl);
-  if (existing) {
-    if (queuedIndex >= 0) {
-      send("download:queued", {
-        id: existing.id,
-        position: queuedIndex + 1,
-        url,
-      });
-    }
-    send("app:notice", { message: "This file is already being downloaded." });
-    return { jobId: existing.id, ok: true, queued: true };
-  }
-  const job = {
-    descriptor: details.descriptor,
-    id: crypto.randomUUID(),
-    queuedAt: new Date().toISOString(),
-    task,
-    title: details.title || "",
-    url,
-  };
-  downloadQueue.push(job);
-  saveQueueState();
-  send("download:queued", {
-    id: job.id,
-    position: downloadQueue.length,
-    url,
-  });
-  pumpDownloadQueue();
-  return { jobId: job.id, ok: true, queued: true };
-}
-
-function restoreDownloadQueue() {
-  let descriptors = [];
-  try {
-    descriptors = JSON.parse(fs.readFileSync(queueStatePath(), "utf8"));
-  } catch {
-    descriptors = [];
-  }
-  fs.rmSync(queueStatePath(), { force: true });
-  if (!Array.isArray(descriptors)) return;
-  for (const descriptor of descriptors.slice(0, 100)) {
-    const parsed = parseHttpUrl(descriptor?.url);
-    if (!parsed) continue;
-    const restored = { ...descriptor, url: parsed.href };
-    detectedUrls.add(restored.url);
-    if (restored.audioUrl) detectedUrls.add(restored.audioUrl);
-    enqueueDownload(restored.url, downloadTask(restored), {
-      descriptor: restored,
-      title: restored.title,
-    });
-  }
-}
-
-function pumpDownloadQueue() {
-  if (appClosing) return;
-  if (preferences.pauseOnBattery && runningOnBattery) return;
-  const concurrency = Math.max(
-    1,
-    Math.min(6, Number(preferences.concurrentDownloads) || 2),
+async function attemptDownload(descriptor) {
+  const started = downloader.save(descriptor);
+  if (started) return started;
+  const [requestUrl] = await mediaSource(
+    [linksOf(descriptor).url],
+    refererFor(descriptor.pageUrl),
+    { byBrowser: true },
   );
-  while (runningQueuedDownloads < concurrency && downloadQueue.length) {
-    const job = downloadQueue.shift();
-    activeQueueJobs.set(job.id, job);
-    runningQueuedDownloads += 1;
-    saveQueueState();
-    Promise.resolve()
-      .then(job.task)
-      .catch((error) => {
-        appData?.log("error", "queued-download-failed", {
-          message: error.message,
-        });
-        send("download:finished", {
-          filename: "",
-          path: "",
-          state: "interrupted",
-          url: job.url,
-        });
-      })
-      .finally(() => {
-        activeQueueJobs.delete(job.id);
-        runningQueuedDownloads -= 1;
-        send("download:queue-changed", {});
-        if (!appClosing) saveQueueState();
-        pumpDownloadQueue();
-      });
-  }
-}
-
-function emitExtractorProgress(child, url) {
-  child.stdout?.setEncoding("utf8");
-  child.stdout?.on("data", (chunk) => {
-    for (const line of chunk.split(/\r?\n/)) {
-      const match = line.match(
-        /MEDIA_SCOUT_PROGRESS:([\d.]+)%\|([^|]*)\|([^|]*)/,
-      );
-      if (!match) continue;
-      send("download:progress", {
-        eta: match[3].trim(),
-        percent: Number(match[1]),
-        speed: match[2].trim(),
-        state: "progressing",
-        url,
-      });
-    }
+  return new Promise((resolve) => {
+    pendingDownloadMetadata.set(requestUrl, descriptor);
+    pendingDownloadResolvers.set(requestUrl, resolve);
+    session.fromPartition(MEDIA_PARTITION).downloadURL(requestUrl);
   });
 }
 
-function youtubeFormat() {
-  if (preferences.audioOnly) return "ba/b";
-  const height = preferences.maxHeight
-    ? `[height<=${Number(preferences.maxHeight)}]`
-    : "";
-  const codec = preferences.preferH264 ? "[vcodec^=avc1]" : "";
-  return (
-    `bv*[ext=mp4]${codec}${height}+ba[ext=m4a]/` +
-    `bv*[ext=mp4]${height}+ba[ext=m4a]/b[ext=mp4]${height}/b`
-  );
-}
-
-function trackedSpawn(command, args, options) {
-  const child = spawn(command, args, options);
-  // A child stalls once a pipe that nobody reads fills up.
-  child.stdout?.resume();
-  child.stderr?.resume();
-  activeChildren.add(child);
-  child.once("close", (code) => {
-    activeChildren.delete(child);
-    if (code && !appClosing && !child.cancelled) {
-      const details = {
-        command: path.basename(command),
-        exitCode: code,
-      };
-      console.error("[media-scout] child process failed", details);
-      appData?.log("error", "child-process-failed", details);
-    }
+function createDownloadQueue() {
+  return new DownloadQueue({
+    concurrency: () =>
+      Math.max(1, Math.min(6, Number(preferences.concurrentDownloads) || 2)),
+    isHeld: () => preferences.pauseOnBattery && runningOnBattery,
+    onError: (error) =>
+      appData?.log("error", "queued-download-failed", {
+        message: error.message,
+      }),
+    run: runDownload,
+    send,
+    statePath: path.join(app.getPath("userData"), "download-queue.json"),
   });
-  return child;
 }
 
-function finalState(child, state) {
-  return state !== "completed" && child.cancelled ? "cancelled" : state;
+function previewDirectory() {
+  return path.join(app.getPath("temp"), "media-scout-previews");
 }
 
 function cleanupTemporaryFiles() {
@@ -576,7 +385,7 @@ function cleanupTemporaryFiles() {
       matches: isWorkingFile,
     },
     {
-      directory: path.join(app.getPath("temp"), "media-scout-previews"),
+      directory: previewDirectory(),
       maxAge: 7 * 24 * 60 * 60 * 1000,
       matches: (name) => /\.mp4$/.test(name) || isWorkingFile(name),
     },
@@ -617,533 +426,6 @@ function cleanupTemporaryFiles() {
   }
 }
 
-function registerRecovery(temporaryPath, metadata) {
-  fs.writeFileSync(
-    `${temporaryPath}.json`,
-    JSON.stringify(metadata, null, 2),
-    "utf8",
-  );
-}
-
-function clearRecovery(temporaryPath) {
-  fs.rmSync(`${temporaryPath}.json`, { force: true });
-}
-
-async function mergeMediaDownload(
-  videoUrl,
-  audioUrl,
-  title = "",
-  pageUrl = "",
-) {
-  const referer = refererFor(pageUrl, true);
-  const [videoSource, audioSource] = await Promise.all([
-    ffmpegSourceUrl(videoUrl, referer),
-    ffmpegSourceUrl(audioUrl, referer),
-  ]);
-  const outputPath = availableDownloadPath(
-    downloadFilename(title, ".mp4", pageUrl),
-  );
-  const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working`;
-  const filename = path.basename(outputPath);
-  registerRecovery(temporaryPath, { pageUrl, sourceUrl: videoUrl, title });
-  send("download:started", { filename, url: videoUrl });
-  return new Promise((resolve) => {
-    let settled = false;
-    const child = trackedSpawn(
-      ffmpegPath,
-      [
-        "-y",
-        ...PROGRESS_ARGUMENTS,
-        ...ffmpegInput(videoSource, referer),
-        ...ffmpegInput(audioSource, referer),
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        temporaryPath,
-      ],
-      { windowsHide: true },
-    );
-    child.temporaryPath = temporaryPath;
-    activeDownloadHandles.set(videoUrl, child);
-    send("download:progress", {
-      percent: 0,
-      phase: "Merging video and audio",
-      state: "progressing",
-      url: videoUrl,
-    });
-    watchFfmpegProgress(child, (progress) =>
-      send("download:progress", {
-        ...progress,
-        state: "progressing",
-        url: videoUrl,
-      }),
-    );
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      const state = finalState(child, result);
-      clearRecovery(temporaryPath);
-      activeDownloadHandles.delete(videoUrl);
-      send("download:finished", {
-        filename,
-        path: state === "completed" ? outputPath : "",
-        state,
-        url: videoUrl,
-      });
-      if (state === "completed")
-        completedDownloadPaths.add(path.resolve(outputPath));
-      finishHistory({
-        filename,
-        outputPath,
-        pageUrl,
-        sourceUrl: videoUrl,
-        state,
-        title,
-      });
-      resolve({ ok: state === "completed" });
-    };
-    child.once("error", () => {
-      if (fs.existsSync(temporaryPath))
-        fs.rmSync(temporaryPath, { force: true });
-      finish("interrupted");
-    });
-    child.once("exit", async (code) => {
-      // ffmpeg reports success even when the sources held no media.
-      if (
-        code !== 0 ||
-        !fs.existsSync(temporaryPath) ||
-        !(await hasMediaData(ffmpegPath, temporaryPath))
-      ) {
-        if (fs.existsSync(temporaryPath))
-          fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-        return;
-      }
-      try {
-        fs.renameSync(temporaryPath, outputPath);
-        finish("completed");
-      } catch {
-        if (fs.existsSync(temporaryPath))
-          fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-      }
-    });
-  });
-}
-
-function downloadHlsPlaylist(url, title = "", pageUrl = "", subtitleUrl = "") {
-  const outputPath = availableDownloadPath(
-    downloadFilename(title, ".mp4", pageUrl),
-  );
-  const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working.mp4`;
-  const filename = path.basename(outputPath);
-  registerRecovery(temporaryPath, { pageUrl, sourceUrl: url, title });
-  send("download:started", { filename, url });
-  return new Promise((resolve) => {
-    let settled = false;
-    const sourceHost = new URL(url).hostname;
-    const flixCloudHeaders = /(?:^|\.)flixcloud\.cc$/i.test(sourceHost)
-      ? [
-          "-headers",
-          "Accept: */*\r\n" +
-            "Origin: https://flixcloud.cc\r\n" +
-            "Referer: https://flixcloud.cc/\r\n" +
-            "Sec-Fetch-Dest: empty\r\n" +
-            "Sec-Fetch-Mode: cors\r\n" +
-            "Sec-Fetch-Site: same-site\r\n" +
-            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36\r\n",
-        ]
-      : [];
-    const child = trackedSpawn(
-      ffmpegPath,
-      [
-        "-y",
-        ...PROGRESS_ARGUMENTS,
-        "-user_agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-          "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-        "-referer",
-        pageUrl || url,
-        ...flixCloudHeaders,
-        "-i",
-        url,
-        ...(subtitleUrl ? ["-i", subtitleUrl] : []),
-        "-map",
-        "0:v?",
-        "-map",
-        "0:a?",
-        ...(subtitleUrl ? ["-map", "1:0?"] : []),
-        "-c",
-        "copy",
-        ...(subtitleUrl ? ["-c:s", "mov_text"] : []),
-        "-bsf:a",
-        "aac_adtstoasc",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        temporaryPath,
-      ],
-      { windowsHide: true },
-    );
-    let stderr = "";
-    child.stderr?.on("data", (chunk) => {
-      if (stderr.length < 8_000) stderr += chunk;
-    });
-    watchFfmpegProgress(child, (progress) =>
-      send("download:progress", { ...progress, state: "progressing", url }),
-    );
-    child.temporaryPath = temporaryPath;
-    activeDownloadHandles.set(url, child);
-    send("download:progress", {
-      percent: 0,
-      phase: "Downloading HLS playlist",
-      state: "progressing",
-      url,
-    });
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      const state = finalState(child, result);
-      clearRecovery(temporaryPath);
-      activeDownloadHandles.delete(url);
-      if (state === "completed")
-        completedDownloadPaths.add(path.resolve(outputPath));
-      send("download:finished", {
-        filename,
-        path: state === "completed" ? outputPath : "",
-        state,
-        url,
-      });
-      finishHistory({
-        filename,
-        outputPath,
-        pageUrl,
-        sourceUrl: url,
-        state,
-        title,
-      });
-      resolve({ ok: state === "completed" });
-    };
-    child.once("error", () => {
-      fs.rmSync(temporaryPath, { force: true });
-      finish("interrupted");
-    });
-    child.once("exit", async (code) => {
-      if (
-        code !== 0 ||
-        !fs.existsSync(temporaryPath) ||
-        !(await hasMediaData(ffmpegPath, temporaryPath))
-      ) {
-        if (!child.cancelled) {
-          appData?.log("error", "hls-download-failed", {
-            pageUrl,
-            stderr: stderr.slice(-4_000),
-            url,
-          });
-        }
-        fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-        return;
-      }
-      try {
-        fs.renameSync(temporaryPath, outputPath);
-        finish("completed");
-      } catch {
-        fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-      }
-    });
-  });
-}
-
-function downloadYouTubePage(pageUrl, title, sourceUrl) {
-  const extension = preferences.audioOnly ? ".mp3" : ".mp4";
-  const outputPath = availableDownloadPath(
-    downloadFilename(title, extension, pageUrl),
-  );
-  const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working${extension}`;
-  const filename = path.basename(outputPath);
-  registerRecovery(temporaryPath, { pageUrl, sourceUrl, title });
-  let settled = false;
-  send("download:started", { filename, url: sourceUrl });
-  return new Promise((resolve) => {
-    const child = trackedSpawn(
-      ytDlpPath,
-      [
-        "--no-playlist",
-        "--no-warnings",
-        "--force-overwrites",
-        "--newline",
-        "--progress-template",
-        "MEDIA_SCOUT_PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-        ...(preferences.speedLimitKbps
-          ? ["--limit-rate", `${Number(preferences.speedLimitKbps)}K`]
-          : []),
-        "--format",
-        youtubeFormat(),
-        "--ffmpeg-location",
-        path.dirname(unpackedBinaryPath(ffmpegPath)),
-        ...(preferences.audioOnly
-          ? ["--extract-audio", "--audio-format", "mp3"]
-          : ["--merge-output-format", "mp4"]),
-        "--output",
-        temporaryPath,
-        pageUrl,
-      ],
-      { windowsHide: true },
-    );
-    child.temporaryPath = temporaryPath;
-    activeDownloadHandles.set(sourceUrl, child);
-    emitExtractorProgress(child, sourceUrl);
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      const state = finalState(child, result);
-      clearRecovery(temporaryPath);
-      activeDownloadHandles.delete(sourceUrl);
-      send("download:finished", {
-        filename,
-        path: state === "completed" ? outputPath : "",
-        state,
-        url: sourceUrl,
-      });
-      if (state === "completed")
-        completedDownloadPaths.add(path.resolve(outputPath));
-      finishHistory({
-        filename,
-        outputPath,
-        pageUrl,
-        sourceUrl,
-        state,
-        title,
-      });
-      resolve({ ok: state === "completed" });
-    };
-    child.once("error", () => finish("interrupted"));
-    child.once("exit", (code) => {
-      if (code !== 0 || !fs.existsSync(temporaryPath)) {
-        removeWorkingFiles(temporaryPath);
-        finish("interrupted");
-        return;
-      }
-      try {
-        fs.renameSync(temporaryPath, outputPath);
-        finish("completed");
-      } catch {
-        if (fs.existsSync(temporaryPath))
-          fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-      }
-    });
-  });
-}
-
-async function downloadDouyinPage(pageUrl, title, sourceUrl) {
-  let douyinSession;
-  try {
-    douyinSession = await createAnonymousDouyinSession(pageUrl);
-  } catch {
-    return { ok: false, message: "Could not start a public Douyin session." };
-  }
-  const outputPath = availableDownloadPath(
-    downloadFilename(title, ".mp4", pageUrl),
-  );
-  const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working.mp4`;
-  const filename = path.basename(outputPath);
-  registerRecovery(temporaryPath, { pageUrl, sourceUrl, title });
-  let settled = false;
-  send("download:started", { filename, url: sourceUrl });
-
-  return new Promise((resolve) => {
-    const child = trackedSpawn(
-      ytDlpPath,
-      [
-        "--no-playlist",
-        "--no-warnings",
-        "--force-overwrites",
-        "--newline",
-        "--progress-template",
-        "MEDIA_SCOUT_PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-        ...(preferences.speedLimitKbps
-          ? ["--limit-rate", `${Number(preferences.speedLimitKbps)}K`]
-          : []),
-        "--cookies",
-        douyinSession.cookieFile,
-        "--format",
-        "best[vcodec^=h264]/best[vcodec^=avc]/best",
-        "--output",
-        temporaryPath,
-        pageUrl,
-      ],
-      { windowsHide: true },
-    );
-    child.temporaryPath = temporaryPath;
-    activeDownloadHandles.set(sourceUrl, child);
-    emitExtractorProgress(child, sourceUrl);
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      const state = finalState(child, result);
-      clearRecovery(temporaryPath);
-      activeDownloadHandles.delete(sourceUrl);
-      douyinSession.dispose();
-      send("download:finished", {
-        filename,
-        path: state === "completed" ? outputPath : "",
-        state,
-        url: sourceUrl,
-      });
-      if (state === "completed")
-        completedDownloadPaths.add(path.resolve(outputPath));
-      finishHistory({
-        filename,
-        outputPath,
-        pageUrl,
-        sourceUrl,
-        state,
-        title,
-      });
-      resolve({ ok: state === "completed" });
-    };
-    child.once("error", () => finish("interrupted"));
-    child.once("exit", (code) => {
-      if (code !== 0 || !fs.existsSync(temporaryPath)) {
-        removeWorkingFiles(temporaryPath);
-        finish("interrupted");
-        return;
-      }
-      try {
-        fs.renameSync(temporaryPath, outputPath);
-        finish("completed");
-      } catch {
-        fs.rmSync(temporaryPath, { force: true });
-        finish("interrupted");
-      }
-    });
-  });
-}
-
-function compatiblePreviewPath(url, audioUrl = "") {
-  const name = crypto
-    .createHash("sha256")
-    .update(`${url}\n${audioUrl}`)
-    .digest("hex")
-    .slice(0, 24);
-  const directory = path.join(app.getPath("temp"), "media-scout-previews");
-  fs.mkdirSync(directory, { recursive: true });
-  return path.join(directory, `${name}.mp4`);
-}
-
-function transcodePreview(url, audioUrl = "") {
-  const outputPath = compatiblePreviewPath(url, audioUrl);
-  if (fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0) {
-    return Promise.resolve({ ok: true, url: pathToFileURL(outputPath).href });
-  }
-  if (previewConversions.has(outputPath)) {
-    return previewConversions.get(outputPath);
-  }
-  const sources = Promise.all(
-    [url, audioUrl]
-      .filter(Boolean)
-      .map((source) => ffmpegSourceUrl(source, mediaReferers.get(source))),
-  );
-  const run = (resolve, resolvedSources) => {
-    const temporaryPath = `${outputPath}.${crypto.randomUUID()}.working`;
-    const inputArguments = [url, audioUrl]
-      .filter(Boolean)
-      .flatMap((source, index) =>
-        ffmpegInput(resolvedSources[index], mediaReferers.get(source)),
-      );
-    const child = trackedSpawn(
-      ffmpegPath,
-      [
-        "-y",
-        ...inputArguments,
-        "-map",
-        "0:v:0?",
-        "-map",
-        audioUrl ? "1:a:0?" : "0:a:0?",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-t",
-        "60",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        temporaryPath,
-      ],
-      { windowsHide: true },
-    );
-    const timeout = setTimeout(() => child.kill(), 180_000);
-    child.once("error", () => {
-      clearTimeout(timeout);
-      resolve({
-        ok: false,
-        message: "The compatible preview converter could not start.",
-      });
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timeout);
-      if (code === 0 && fs.existsSync(temporaryPath)) {
-        try {
-          if (fs.existsSync(outputPath)) {
-            fs.rmSync(temporaryPath, { force: true });
-          } else {
-            fs.renameSync(temporaryPath, outputPath);
-          }
-          resolve({ ok: true, url: pathToFileURL(outputPath).href });
-        } catch {
-          if (fs.existsSync(temporaryPath))
-            fs.rmSync(temporaryPath, { force: true });
-          resolve({
-            ok: false,
-            message: "Preview unavailable. You can still save the media.",
-          });
-        }
-        return;
-      }
-      if (fs.existsSync(temporaryPath))
-        fs.rmSync(temporaryPath, { force: true });
-      resolve({
-        ok: false,
-        message: "This Douyin video could not be converted for preview.",
-      });
-    });
-  };
-  const conversion = sources.then(
-    (resolvedSources) =>
-      new Promise((resolve) => run(resolve, resolvedSources)),
-  );
-  previewConversions.set(outputPath, conversion);
-  conversion.finally(() => previewConversions.delete(outputPath));
-  return conversion;
-}
-
 function send(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
@@ -1162,8 +444,10 @@ function addDetectedMedia(media) {
     /(^|\.)instagram\.com$/i.test(page.hostname) &&
     (/\/(?:p|reel|reels|tv)\/[^/]+/i.test(page.pathname) ||
       page.searchParams.has("modal_id"));
+  // YouTube serves every video from the same path, so those go by page too.
+  const youtubePage = page && /(^|\.)youtube\.com$/i.test(page.hostname);
   const key =
-    media.source === "Public page resolver" && page
+    page && (youtubePage || media.source === "Public page resolver")
       ? instagramPost
         ? `page:${page.hostname.toLowerCase()}${page.pathname}:${mediaKey(media.url)}`
         : `page:${media.pageUrl}`
@@ -1200,20 +484,21 @@ function addDetectedMedia(media) {
   return true;
 }
 
+function resolverPreferences() {
+  const { authorizedDomains, maxHeight, preferH264 } = preferences;
+  return { authorizedDomains, maxHeight, preferH264 };
+}
+
+function resolvePage(rawUrl, overrides = {}) {
+  return resolvePublicPage(rawUrl, { ...resolverPreferences(), ...overrides });
+}
+
+// Also answers with { playlist } for a link to one, for the user to pick from.
 async function resolveAndCapture(rawUrl, source = "Public page resolver") {
-  let douyinSession = null;
-  let resolved;
-  try {
-    if (isDouyinVideoUrl(rawUrl)) {
-      douyinSession = await createAnonymousDouyinSession(rawUrl);
-    }
-    resolved = await resolvePublicPage(rawUrl, {
-      authorizedDomains: preferences.authorizedDomains,
-      cookieFile: douyinSession?.cookieFile,
-    });
-  } finally {
-    douyinSession?.dispose();
-  }
+  const playlistUrl = normalizePlaylistUrl(rawUrl);
+  const resolved = playlistUrl
+    ? await listPlaylist(playlistUrl)
+    : await resolvePage(rawUrl);
   if (!resolved.ok) {
     lastResolverError = resolved.reason || "Unknown resolver error.";
     appData?.log("error", "resolve-failed", {
@@ -1223,6 +508,7 @@ async function resolveAndCapture(rawUrl, source = "Public page resolver") {
     return resolved;
   }
   lastResolverError = "";
+  if (resolved.playlist) return { ...resolved, added: 0 };
   let added = 0;
   for (const url of resolved.candidates) {
     const parsed = parseHttpUrl(url);
@@ -1240,15 +526,7 @@ async function resolveAndCapture(rawUrl, source = "Public page resolver") {
     if (genericProvider && !classification.allowed) continue;
     const extension =
       classification.extension || path.extname(parsed.pathname) || ".mp4";
-    const audioExtension = /\.(?:aac|flac|m4a|mp3|oga|ogg|opus|wav)$/i.test(
-      extension,
-    );
-    const mime =
-      classification.mime !== "unknown"
-        ? classification.mime
-        : audioExtension
-          ? "audio/unknown"
-          : "video/unknown";
+    const mime = displayMime(parsed.href, classification);
     const analysis = resolved.analysis
       ? {
           ...resolved.analysis,
@@ -1271,6 +549,7 @@ async function resolveAndCapture(rawUrl, source = "Public page resolver") {
         pageUrl: resolved.pageUrl,
         size: resolved.candidateSizes?.[parsed.href] || 0,
         source,
+        subtitles: resolved.subtitles || [],
         thumbnail: resolved.thumbnail || "",
         title: resolved.title || "",
         variants: resolved.variants || [],
@@ -1307,46 +586,43 @@ function configureMediaSession() {
     activeDownloadHandles.set(requestedUrl, item);
     const reportedState = resumeWhenInterrupted(item);
     const itemExtension = path.extname(item.getFilename()) || ".mp4";
-    item.setSavePath(
-      availableDownloadPath(
-        downloadFilename(
-          metadata.title || path.parse(item.getFilename()).name,
-          itemExtension,
-          metadata.pageUrl,
-        ),
+    const savePath = availablePath(
+      downloadDirectory,
+      downloader.filenameFor(
+        {
+          pageUrl: metadata.pageUrl,
+          title: metadata.title || path.parse(item.getFilename()).name,
+        },
+        itemExtension,
       ),
     );
+    const filename = path.basename(savePath);
+    item.setSavePath(savePath);
     send("download:started", {
-      filename: item.getFilename(),
+      filename,
       url: requestedUrl,
     });
 
-    item.once("done", (_downloadEvent, doneState) => {
-      const state = reportedState(doneState);
+    // Some servers answer an expired link with a web page.
+    const isWebPage = item.getMimeType() === "text/html";
+    if (isWebPage) item.cancel();
+
+    item.once("done", async (_downloadEvent, doneState) => {
+      const state = isWebPage ? "interrupted" : reportedState(doneState);
+      const bytesLeft = item.getTotalBytes() - item.getReceivedBytes();
       activeDownloadHandles.delete(requestedUrl);
       pendingDownloadMetadata.delete(startUrl);
-      pendingDownloadResolvers.get(startUrl)?.({
-        ok: state === "completed",
-      });
+      const finish = pendingDownloadResolvers.get(startUrl);
       pendingDownloadResolvers.delete(startUrl);
-      if (state === "completed") {
-        completedDownloadPaths.add(path.resolve(item.getSavePath()));
+      let reason;
+      if (isWebPage) reason = failureReason("HTTP Error 404");
+      else if (state === "interrupted" && !appClosing) {
+        reason = await directFailureReason(startUrl, {
+          bytesLeft,
+          directory: downloadDirectory,
+        });
       }
-      finishHistory({
-        filename: item.getFilename(),
-        outputPath: item.getSavePath(),
-        pageUrl: metadata.pageUrl,
-        size: item.getReceivedBytes(),
-        sourceUrl: requestedUrl,
-        state,
-        title: metadata.title,
-      });
-      send("download:finished", {
-        filename: item.getFilename(),
-        path: item.getSavePath(),
-        state,
-        url: requestedUrl,
-      });
+      finish?.({ filename, outputPath: savePath, reason, state });
     });
 
     item.on("updated", (_downloadEvent, state) => {
@@ -1355,7 +631,7 @@ function configureMediaSession() {
       const totalBytes = item.getTotalBytes();
       const receivedBytes = item.getReceivedBytes();
       send("download:progress", {
-        filename: item.getFilename(),
+        filename,
         phase:
           state === "interrupted"
             ? "Connection lost. Reconnecting…"
@@ -1394,23 +670,14 @@ function launchCaptureBridge() {
   captureBridge = startCaptureBridge(
     (media) => addDetectedMedia(media),
     BRIDGE_PORT,
-    async (pageUrl) => {
-      if (!isDouyinVideoUrl(pageUrl)) {
-        return { authorizedDomains: preferences.authorizedDomains };
-      }
-      const douyinSession = await createAnonymousDouyinSession(pageUrl);
-      return {
-        authorizedDomains: preferences.authorizedDomains,
-        cookieFile: douyinSession.cookieFile,
-        dispose: () => douyinSession.dispose(),
-      };
-    },
+    async () => resolverPreferences(),
     {
       log: (...args) => appData?.log(...args),
       pairingCode,
       tokens: companionTokens,
       onTokensChanged: saveSettings,
       approvePairing: approveCompanion,
+      getAuthorizedDomains: () => preferences.authorizedDomains,
       appChannel: APP_CHANNEL,
       appVersion: app.getVersion(),
     },
@@ -1459,77 +726,17 @@ function createWindow() {
     }
   });
 
+  // The window only ever shows the app's own page, whatever is dropped on it.
+  mainWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   mainWindow.loadFile(path.join(__dirname, "index.html"));
 
-  const capturePath = process.env.MEDIA_SCOUT_CAPTURE_PATH;
-  if (capturePath) {
-    mainWindow.webContents.once("did-finish-load", () => {
-      setTimeout(
-        async () => {
-          if (process.env.MEDIA_SCOUT_START_URL) {
-            await resolveAndCapture(process.env.MEDIA_SCOUT_START_URL);
-            await new Promise((resolve) => setTimeout(resolve, 500));
-          }
-          if (!process.env.MEDIA_SCOUT_START_URL) {
-            const sampleUrl =
-              "https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4";
-            detectedUrls.add(sampleUrl);
-            detectedKeys.add(mediaKey(sampleUrl));
-            send("media:detected", {
-              allowed: true,
-              detectedAt: new Date().toISOString(),
-              extension: ".mp4",
-              hostname: "archive.org",
-              mime: "video/mp4",
-              pageHost: "archive.org",
-              size: 47_382_528,
-              url: sampleUrl,
-            });
-            await new Promise((resolve) => setTimeout(resolve, 250));
-          }
-          if (process.env.MEDIA_SCOUT_CAPTURE_LIST === "yes") {
-            for (let index = 1; index <= 12; index += 1) {
-              const sampleUrl = `http://127.0.0.1/local-video-${index}.mp4`;
-              detectedUrls.add(sampleUrl);
-              detectedKeys.add(mediaKey(sampleUrl));
-              send("media:detected", {
-                allowed: true,
-                detectedAt: new Date().toISOString(),
-                extension: ".mp4",
-                hostname: "127.0.0.1",
-                mime: "video/mp4",
-                pageHost: "Local layout test",
-                size: index * 1_048_576,
-                url: sampleUrl,
-              });
-            }
-            await new Promise((resolve) => setTimeout(resolve, 350));
-          }
-          if (process.env.MEDIA_SCOUT_CAPTURE_PREVIEW !== "no") {
-            await mainWindow.webContents.executeJavaScript(
-              "document.querySelector('.preview-button')?.click()",
-            );
-          }
-          if (process.env.MEDIA_SCOUT_CAPTURE_VIEW) {
-            const view = JSON.stringify(process.env.MEDIA_SCOUT_CAPTURE_VIEW);
-            await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-view=' + ${view} + ']')?.click()`,
-            );
-          }
-          if (process.env.MEDIA_SCOUT_CAPTURE_RIGHTS === "yes") {
-            await mainWindow.webContents.executeJavaScript(
-              "document.querySelector('#rightsDialog')?.showModal()",
-            );
-          }
-          await new Promise((resolve) => setTimeout(resolve, 850));
-          const image = await mainWindow.webContents.capturePage();
-          fs.writeFileSync(capturePath, image.toPNG());
-          app.quit();
-        },
-        process.env.MEDIA_SCOUT_START_URL ? 9_000 : 1_600,
-      );
-    });
-  }
+  takeScreenshotIfAsked({
+    addMedia: addDetectedMedia,
+    quit: () => app.quit(),
+    resolvePage: resolveAndCapture,
+    webContents: mainWindow.webContents,
+  });
 }
 
 function showMainWindow() {
@@ -1560,6 +767,7 @@ function createTray() {
 }
 
 app.whenReady().then(() => {
+  if (!isFirstInstance) return;
   appData = new AppData(app.getPath("userData"));
   for (const entry of appData.getHistory()) {
     if (
@@ -1580,27 +788,50 @@ app.whenReady().then(() => {
   powerMonitor.on("on-ac", () => {
     runningOnBattery = false;
     batteryPause.resume(activeDownloadHandles.values());
-    pumpDownloadQueue();
+    downloadQueue.pump();
   });
   app.setLoginItemSettings({ openAtLogin: preferences.openAtLogin === true });
   cleanupTemporaryFiles();
   configureMediaSession();
-  restoreDownloadQueue();
+  previews = createPreviews({
+    directory: previewDirectory(),
+    ffmpegPath,
+    mediaSource,
+    spawnChild: (...args) => children.spawn(...args),
+  });
+  ytDlpUpdater = new YtDlpUpdater({
+    bundledPath: BUNDLED_YT_DLP_PATH,
+    directory: path.join(app.getPath("userData"), "yt-dlp"),
+    log: (...args) => appData.log(...args),
+  });
+  const ytDlpReady = ytDlpUpdater.start();
+  downloadQueue = createDownloadQueue();
+  downloadQueue.restore();
   launchCaptureBridge();
   createWindow();
   createTray();
   updater = configureUpdates(send, (...args) => appData.log(...args));
   if (app.isPackaged) {
     setTimeout(() => updater.checkForUpdates().catch(() => {}), 4_000);
+    const updateYtDlpIfDue = async () => {
+      await ytDlpReady;
+      if (preferences.autoUpdateYtDlp && ytDlpUpdater.isDue()) {
+        await ytDlpUpdater.check();
+      }
+    };
+    setTimeout(updateYtDlpIfDue, 10_000);
+    ytDlpTimer = setInterval(updateYtDlpIfDue, 60 * 60 * 1000);
   }
   clipboardTimer = setInterval(() => {
     if (!preferences.clipboardMonitoring) return;
     const value = clipboard.readText().trim();
     if (!value || value === lastClipboardText) return;
     lastClipboardText = value;
-    const supportedUrl = normalizePublicPage(value, {
-      authorizedDomains: preferences.authorizedDomains,
-    });
+    const supportedUrl =
+      normalizePlaylistUrl(value) ||
+      normalizePublicPage(value, {
+        authorizedDomains: preferences.authorizedDomains,
+      });
     if (supportedUrl) send("clipboard:suggestion", { url: supportedUrl });
   }, 1_500);
 
@@ -1611,13 +842,13 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   appClosing = true;
-  saveQueueState();
+  downloadQueue?.close();
   clearTimeout(captureBridgeRetryTimer);
+  clearInterval(ytDlpTimer);
   clearInterval(clipboardTimer);
   if (captureBridge) captureBridge.shutdown();
-  cancelChildrenNow(activeChildren);
   // The saved queue starts these again, so what they wrote is of no more use.
-  for (const { temporaryPath } of activeChildren) {
+  for (const { temporaryPath } of children.cancelAllNow()) {
     if (temporaryPath) removeWorkingFilesNow(temporaryPath);
   }
   tray?.destroy();
@@ -1663,7 +894,7 @@ ipcMain.handle("settings:update-preferences", (_event, nextPreferences) => {
   if (!preferences.pauseOnBattery) {
     batteryPause.resume(activeDownloadHandles.values());
   }
-  pumpDownloadQueue();
+  downloadQueue.pump();
   return { ok: true, preferences };
 });
 
@@ -1759,12 +990,18 @@ ipcMain.handle("extension:status", () => {
   } catch {
     extensionAvailable = false;
   }
+  // Extensions from before 0.7.12 do not report their version.
+  const outdatedVersion = captureBridge
+    ?.extensionVersions()
+    .find((version) => compareVersions(version || 0, manifestVersion) < 0);
   return {
     appChannel: APP_CHANNEL,
     appVersion: app.getVersion(),
     bridgeOnline: Boolean(captureBridge?.listening),
     connected: Boolean(captureBridge?.isPaired()),
     extensionAvailable,
+    extensionOutdated: outdatedVersion !== undefined,
+    extensionVersion: outdatedVersion || "",
     manifestVersion,
     ok: true,
   };
@@ -1798,133 +1035,107 @@ ipcMain.handle("media:copy", (_event, url) => {
   return { ok: true };
 });
 
-ipcMain.handle(
-  "media:download",
-  async (
-    _event,
-    url,
-    audioUrl = "",
-    title = "",
-    pageUrl = "",
-    subtitleUrl = "",
-  ) => {
-    const parsed = parseHttpUrl(url);
-    const parsedAudio = audioUrl ? parseHttpUrl(audioUrl) : null;
-    const parsedSubtitle = subtitleUrl ? parseHttpUrl(subtitleUrl) : null;
-    if (!parsed || !detectedUrls.has(parsed.href)) {
-      return {
-        ok: false,
-        message: "This link is not an approved detected media request.",
-      };
-    }
-    if (audioUrl && (!parsedAudio || !detectedUrls.has(parsedAudio.href))) {
-      return { ok: false, message: "The detected audio track is unavailable." };
-    }
-    if (
-      subtitleUrl &&
-      (!parsedSubtitle || !detectedUrls.has(parsedSubtitle.href))
-    ) {
-      return { ok: false, message: "The detected subtitle is unavailable." };
-    }
+function downloadType({ audioUrl, pageUrl, url }) {
+  const pageHost = parseHttpUrl(pageUrl)?.hostname;
+  if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(pageHost)) {
+    return "youtube";
+  }
+  if (audioUrl) return "merge";
+  return classifyMedia(url).isHls || detectedHlsUrls.has(url)
+    ? "hls"
+    : "direct";
+}
 
-    if (!downloadRightsConfirmed) {
-      return { ok: false, needsPermission: true };
-    }
-    const parsedPage = parseHttpUrl(pageUrl);
-    if (
-      parsedPage &&
-      ["youtube.com", "www.youtube.com", "m.youtube.com"].includes(
-        parsedPage.hostname.toLowerCase(),
-      )
-    ) {
-      const descriptor = {
-        audioUrl: "",
-        pageUrl: parsedPage.href,
-        title,
+const validHeight = (value) =>
+  Number.isInteger(value) && value > 0 && value < 10_000 ? value : 0;
+
+ipcMain.handle("media:download", (_event, request = {}) => {
+  const links = {};
+  for (const [name, message] of [
+    ["url", "This link is not an approved detected media request."],
+    ["audioUrl", "The detected audio track is unavailable."],
+    ["subtitleUrl", "The detected subtitle is unavailable."],
+  ]) {
+    links[name] = "";
+    if (!request[name] && name !== "url") continue;
+    links[name] = parseHttpUrl(request[name])?.href;
+    if (!detectedUrls.has(links[name])) return { ok: false, message };
+  }
+  if (!downloadRightsConfirmed) return { ok: false, needsPermission: true };
+
+  const pageUrl = parseHttpUrl(request.pageUrl)?.href || "";
+  const audioOnly = request.audioOnly === true;
+  const { auto, code } = request.subtitle || {};
+  // Tells saving the sound of a video apart from saving the video.
+  const id = new URL(links.url);
+  if (audioOnly) id.hash = "audio";
+  return downloadQueue.enqueue({
+    audioOnly,
+    height: validHeight(request.height),
+    links,
+    pageUrl,
+    subtitle: /^[a-z][\w-]*$/i.test(code || "")
+      ? { auto: auto === true, code }
+      : undefined,
+    title: String(request.title || ""),
+    type: downloadType({ ...links, pageUrl }),
+    url: id.href,
+  });
+});
+
+ipcMain.handle("playlist:download", (_event, request = {}) => {
+  if (!downloadRightsConfirmed) return { ok: false, needsPermission: true };
+  const audioOnly = request.audioOnly === true;
+  const entries = Array.isArray(request.entries) ? request.entries : [];
+  const added = downloadQueue.enqueueAll(
+    entries.flatMap(({ title, url }) => {
+      const pageUrl = normalizePublicPage(url);
+      if (!pageUrl || downloadType({ pageUrl, url }) !== "youtube") return [];
+      return {
+        audioOnly,
+        height: validHeight(request.height),
+        pageUrl,
+        title: String(title || ""),
         type: "youtube",
-        url: parsed.href,
+        url: audioOnly ? `${pageUrl}#audio` : pageUrl,
       };
-      return enqueueDownload(parsed.href, downloadTask(descriptor), {
-        descriptor,
-        title,
-      });
-    }
-    if (parsedPage && isDouyinVideoUrl(parsedPage.href)) {
-      const descriptor = {
-        audioUrl: "",
-        pageUrl: parsedPage.href,
-        title,
-        type: "douyin",
-        url: parsed.href,
-      };
-      return enqueueDownload(parsed.href, downloadTask(descriptor), {
-        descriptor,
-        title,
-      });
-    }
-    if (parsedAudio) {
-      const descriptor = {
-        audioUrl: parsedAudio.href,
-        pageUrl,
-        subtitleUrl: parsedSubtitle?.href || "",
-        title,
-        type: "merge",
-        url: parsed.href,
-      };
-      return enqueueDownload(parsed.href, downloadTask(descriptor), {
-        descriptor,
-        title,
-      });
-    }
-    const classification = classifyMedia(parsed.href);
-    if (classification.isHls || detectedHlsUrls.has(parsed.href)) {
-      const descriptor = {
-        audioUrl: "",
-        pageUrl,
-        subtitleUrl: parsedSubtitle?.href || "",
-        title,
-        type: "hls",
-        url: parsed.href,
-      };
-      return enqueueDownload(parsed.href, downloadTask(descriptor), {
-        descriptor,
-        title,
-      });
-    }
-    const descriptor = {
-      audioUrl: "",
-      pageUrl,
-      title,
-      type: "direct",
-      url: parsed.href,
-    };
-    return enqueueDownload(parsed.href, downloadTask(descriptor), {
-      descriptor,
-      title,
-    });
-  },
-);
+    }),
+  );
+  return { added, ok: true };
+});
+
+function cancelActive(handle) {
+  if (typeof handle.cancel === "function") handle.cancel();
+  else if (typeof handle.kill === "function") cancelChild(handle);
+}
 
 ipcMain.handle("media:cancel", (_event, url) => {
   const parsed = parseHttpUrl(url);
-  if (!parsed || !detectedUrls.has(parsed.href)) return { ok: false };
-  const queuedIndex = downloadQueue.findIndex((job) => job.url === parsed.href);
-  if (queuedIndex >= 0) {
-    downloadQueue.splice(queuedIndex, 1);
-    saveQueueState();
-    send("download:finished", {
-      filename: "",
-      path: "",
-      state: "cancelled",
-      url: parsed.href,
-    });
-    return { ok: true };
-  }
+  if (!parsed) return { ok: false };
+  if (downloadQueue.cancelWaiting(parsed.href)) return { ok: true };
   const handle = activeDownloadHandles.get(parsed.href);
   if (!handle) return { ok: false, message: "Download is no longer active." };
-  if (typeof handle.cancel === "function") handle.cancel();
-  else if (typeof handle.kill === "function") cancelChild(handle);
+  cancelActive(handle);
   return { ok: true };
+});
+
+ipcMain.handle("downloads:cancel-all", () => {
+  downloadQueue.cancelAllWaiting();
+  for (const handle of [...activeDownloadHandles.values()]) {
+    cancelActive(handle);
+  }
+  return { ok: true };
+});
+
+ipcMain.handle("history:retry", (_event, id) => {
+  if (!downloadRightsConfirmed) {
+    return { message: "Save one item first to confirm rights.", ok: false };
+  }
+  const request = appData
+    .getHistory()
+    .find((entry) => entry.id === id)?.request;
+  if (!parseHttpUrl(request?.url)) return { ok: false };
+  return downloadQueue.enqueue(request, { stale: true });
 });
 
 ipcMain.handle("media:toggle-pause", (_event, url) => {
@@ -1959,7 +1170,9 @@ ipcMain.handle(
     if (audioUrl && (!parsedAudio || !detectedUrls.has(parsedAudio.href))) {
       return { ok: false, message: "The detected audio track is unavailable." };
     }
-    return transcodePreview(parsed.href, parsedAudio?.href || "");
+    return previews.convert(parsed.href, parsedAudio?.href || "", (source) =>
+      mediaReferers.get(source),
+    );
   },
 );
 
@@ -2045,37 +1258,11 @@ ipcMain.handle("file:open", async (_event, filePath) => {
 
 ipcMain.handle("history:list", () => appData.getHistory());
 
-ipcMain.handle("downloads:list", () => ({
-  active: [...activeQueueJobs.values()].map(({ id, queuedAt, title, url }) => ({
-    id,
-    queuedAt,
-    state: "active",
-    title,
-    url,
-  })),
-  queued: downloadQueue.map(({ id, queuedAt, title, url }) => ({
-    id,
-    queuedAt,
-    state: "queued",
-    title,
-    url,
-  })),
-}));
+ipcMain.handle("downloads:list", () => downloadQueue.list());
 
-ipcMain.handle("downloads:reorder", (_event, jobId, direction) => {
-  const index = downloadQueue.findIndex((job) => job.id === jobId);
-  const offset = direction === "up" ? -1 : direction === "down" ? 1 : 0;
-  const target = index + offset;
-  if (index < 0 || target < 0 || target >= downloadQueue.length) {
-    return { ok: false };
-  }
-  [downloadQueue[index], downloadQueue[target]] = [
-    downloadQueue[target],
-    downloadQueue[index],
-  ];
-  saveQueueState();
-  return { ok: true };
-});
+ipcMain.handle("downloads:reorder", (_event, jobId, direction) => ({
+  ok: downloadQueue.move(jobId, direction),
+}));
 
 ipcMain.handle("downloads:pause-all", () => {
   let paused = 0;
@@ -2096,18 +1283,17 @@ ipcMain.handle("history:clear", () => {
 
 ipcMain.handle("capture:batch", async (_event, values) => {
   const urls = [...new Set(Array.isArray(values) ? values : [])].slice(0, 50);
-  const results = [];
-  for (const url of urls) {
+  const results = await mapLimit(urls, 4, async (url) => {
     try {
-      results.push({ url, ...(await resolveAndCapture(url, "Batch capture")) });
+      return { url, ...(await resolveAndCapture(url, "Batch capture")) };
     } catch (error) {
       appData.log("error", "batch-resolve-failed", {
         message: error.message,
         url,
       });
-      results.push({ ok: false, reason: "Resolver failed.", url });
+      return { ok: false, reason: "Resolver failed.", url };
     }
-  }
+  });
   return { ok: true, results };
 });
 
@@ -2126,13 +1312,13 @@ ipcMain.handle("diagnostics:get", () => {
     downloadDirectoryWritable,
     electronVersion: process.versions.electron,
     ffmpegPath: path.basename(ffmpegPath),
-    pendingProcesses: activeChildren.size,
+    pendingProcesses: children.active.size,
     runningOnBattery,
     platform: process.platform,
     platformResolvers: "Instagram, YouTube, Bilibili, Douyin configured",
     recoverableFiles: recoverableFiles.length,
     resolverStatus: lastResolverError || "Ready",
-    ytDlpPath: path.basename(ytDlpPath),
+    ytDlpVersion: ytDlpUpdater.version || "Unknown",
   });
 });
 
@@ -2165,13 +1351,7 @@ ipcMain.handle("privacy:clear-data", async () => {
   preferences = { ...DEFAULT_PREFERENCES };
   companionTokens.clear();
   fs.rmSync(settingsPath(), { force: true });
-  const previewDirectory = path.join(
-    app.getPath("temp"),
-    "media-scout-previews",
-  );
-  if (fs.existsSync(previewDirectory)) {
-    fs.rmSync(previewDirectory, { force: true, recursive: true });
-  }
+  fs.rmSync(previewDirectory(), { force: true, recursive: true });
   await session.fromPartition(MEDIA_PARTITION).clearStorageData();
   return { ok: true };
 });
@@ -2216,6 +1396,8 @@ ipcMain.handle("recovery:retry", async (_event, filePath) => {
   return { ok: true };
 });
 
+ipcMain.handle("yt-dlp:update", () => ytDlpUpdater.check());
+
 ipcMain.handle("update:check", async () => {
   if (!app.isPackaged) {
     return { ok: false, message: "Updates are available in packaged builds." };
@@ -2230,7 +1412,7 @@ ipcMain.handle("update:download", async () => {
 });
 
 ipcMain.handle("update:install", async () => {
-  if (activeQueueJobs.size) {
+  if (downloadQueue.activeCount) {
     const { response } = await dialog.showMessageBox(mainWindow, {
       buttons: ["Update now", "Later"],
       cancelId: 1,

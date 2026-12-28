@@ -1,6 +1,7 @@
 "use strict";
 
-const { execFile, execFileSync } = require("node:child_process");
+const { execFile, execFileSync, spawn } = require("node:child_process");
+const path = require("node:path");
 
 const treeArguments = (children) => [
   ...children.flatMap((child) => ["/pid", String(child.pid)]),
@@ -45,4 +46,36 @@ function cancelChildrenNow(children) {
   for (const child of running) child.kill();
 }
 
-module.exports = { cancelChild, cancelChildrenNow };
+// The processes the app has running.
+class ChildProcesses {
+  constructor(onFailure) {
+    this.active = new Set();
+    this.closing = false;
+    this.onFailure = onFailure;
+  }
+
+  spawn(command, args, options) {
+    const child = spawn(command, args, options);
+    // A child stalls once a pipe that nobody reads fills up.
+    child.stdout?.resume();
+    child.stderr?.resume();
+    this.active.add(child);
+    child.once("close", (code) => {
+      this.active.delete(child);
+      if (code && !this.closing && !child.cancelled) {
+        this.onFailure({ command: path.basename(command), exitCode: code });
+      }
+    });
+    return child;
+  }
+
+  // Returns the children it stopped.
+  cancelAllNow() {
+    this.closing = true;
+    const stopped = [...this.active];
+    cancelChildrenNow(stopped);
+    return stopped;
+  }
+}
+
+module.exports = { cancelChild, cancelChildrenNow, ChildProcesses };

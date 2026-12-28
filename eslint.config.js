@@ -4,6 +4,7 @@ const nodeGlobals = {
   AbortController: "readonly",
   AbortSignal: "readonly",
   Buffer: "readonly",
+  Response: "readonly",
   URL: "readonly",
   URLSearchParams: "readonly",
   __dirname: "readonly",
@@ -30,10 +31,11 @@ module.exports = [
     }
   },
   {
-    files: ["src/renderer.js"],
+    files: ["src/playlist-dialog.js", "src/renderer.js"],
     languageOptions: {
       globals: {
         ...nodeGlobals,
+        Option: "readonly",
         document: "readonly",
         window: "readonly"
       }

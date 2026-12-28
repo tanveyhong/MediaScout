@@ -487,3 +487,28 @@ test("fetches Bilibili media in bounded ranges behind open-ended requests", asyn
   assert.ok(ranges.length > 3);
   assert.ok(ranges.every((range) => /^bytes=\d+-\d+$/.test(range)));
 });
+
+test("tells which version of the extension is running", async (t) => {
+  const bridge = startCaptureBridge(
+    () => {},
+    0,
+    () => ({}),
+    { tokens: new Set(["new-key", "old-key"]) },
+  );
+  t.after(() => bridge.shutdown());
+  await once(bridge, "listening");
+  const poll = (headers) =>
+    fetch(`http://127.0.0.1:${bridge.address().port}/commands`, { headers });
+  assert.deepEqual(bridge.extensionVersions(), []);
+  await poll({
+    "X-Media-Scout-Pairing": "wrong",
+    "X-Media-Scout-Version": "9",
+  });
+  assert.deepEqual(bridge.extensionVersions(), []);
+  await poll({
+    "X-Media-Scout-Pairing": "new-key",
+    "X-Media-Scout-Version": "0.7.12",
+  });
+  await poll({ "X-Media-Scout-Pairing": "old-key" });
+  assert.deepEqual(bridge.extensionVersions(), ["0.7.12", ""]);
+});

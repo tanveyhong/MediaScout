@@ -1,0 +1,94 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const source = fs.readFileSync(
+  path.join(__dirname, "..", "browser-extension", "service-worker.js"),
+  "utf8",
+);
+
+function loadWorker(storage = {}) {
+  const sent = [];
+  const event = { addListener() {} };
+  const context = vm.createContext({
+    chrome: {
+      alarms: { create() {}, onAlarm: event },
+      runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
+        onMessage: event,
+      },
+      storage: {
+        local: {
+          get: async () => storage,
+          set: async (values) => Object.assign(storage, values),
+        },
+      },
+      tabs: { onActivated: event, onUpdated: event },
+      webRequest: { onBeforeRequest: event },
+    },
+    clearTimeout() {},
+    fetch: async (url, options) => {
+      if (url.endsWith("/resolve")) sent.push(JSON.parse(options.body).pageUrl);
+      return {
+        json: async () => ({ authorizedDomains: ["owner.example"] }),
+        ok: true,
+      };
+    },
+    setTimeout() {},
+    URL,
+  });
+  vm.runInContext(source, context);
+  return { report: context.resolvePage, sent, storage };
+}
+
+test("does not report ordinary pages", async () => {
+  const { report, sent } = loadWorker();
+  for (const url of [
+    "https://bank.example/accounts",
+    "https://www.youtube.com/",
+    "https://www.instagram.com/someone/",
+    "https://en.wikipedia.org/wiki/Cat",
+    "https://notyoutube.com/watch?v=dQw4w9WgXcQ",
+    "chrome://extensions",
+  ]) {
+    assert.equal(await report(url), false, url);
+  }
+  assert.deepEqual(sent, []);
+});
+
+test("reports pages the app can resolve on its own", async () => {
+  const { report, sent } = loadWorker();
+  const urls = [
+    "https://www.youtube.com/watch?list=x&v=dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXcQ",
+    "https://www.instagram.com/reel/AbC_123/",
+    "https://www.bilibili.com/video/BV1wKSwzDErt/",
+    "https://www.douyin.com/video/7657927426404582641",
+    "https://archive.org/details/ElephantsDream",
+    "https://commons.wikimedia.org/wiki/File:Sample.webm",
+  ];
+  for (const url of urls) assert.equal(await report(url), true, url);
+  assert.deepEqual(sent, urls);
+});
+
+test("reports any page with media, or that the user asked for", async () => {
+  const { report, sent } = loadWorker();
+  await report("https://site.example/a", {
+    mediaUrl: "https://site.example/clip.mp4",
+  });
+  await report("https://site.example/b", { requested: true });
+  assert.deepEqual(sent, ["https://site.example/a", "https://site.example/b"]);
+});
+
+test("reports the domains the user authorized in the app", async () => {
+  const { report, sent, storage } = loadWorker();
+  await new Promise(setImmediate);
+  assert.deepEqual([...storage.authorizedDomains], ["owner.example"]);
+  await report("https://media.owner.example/watch/1");
+  await report("https://notowner.example/watch/1");
+  assert.deepEqual(sent, ["https://media.owner.example/watch/1"]);
+});

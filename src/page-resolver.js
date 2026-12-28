@@ -1,54 +1,11 @@
 "use strict";
 
 const path = require("node:path");
-const { execFile } = require("node:child_process");
-const { unpackedBinaryPath } = require("./binary-path");
+const { pageFailureReason } = require("./failure-reason");
 const { classifyMedia, parseHttpUrl } = require("./policy");
 const { genericProviderFor } = require("./provider-registry");
 const { resolveReanimePage } = require("./reanime-resolver");
-
-const YT_DLP_PATH = unpackedBinaryPath(
-  path.join(
-    path.dirname(require.resolve("@distube/yt-dlp")),
-    "..",
-    "bin",
-    process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp",
-  ),
-);
-
-function ytDlpJson(url, options = {}, execution = {}) {
-  const args = [
-    "--dump-single-json",
-    "--no-playlist",
-    "--no-warnings",
-    "--skip-download",
-  ];
-  if (options.format) args.push("--format", options.format);
-  if (options.cookies) args.push("--cookies", options.cookies);
-  args.push(url);
-  return new Promise((resolve, reject) => {
-    execFile(
-      YT_DLP_PATH,
-      args,
-      {
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: execution.timeout || 30_000,
-        windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        try {
-          resolve(JSON.parse(stdout));
-        } catch (parseError) {
-          reject(parseError);
-        }
-      },
-    );
-  });
-}
+const { mp4Format, ytDlpJson } = require("./yt-dlp");
 
 const INSTAGRAM_HOSTS = new Set(["instagram.com", "www.instagram.com"]);
 const INSTAGRAM_PATH = /^\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+\/?$/;
@@ -216,17 +173,17 @@ async function resolvePublicPage(rawUrl, options = {}) {
     }
   }
   if (pageHost.endsWith("youtube.com")) {
-    return resolveExtractorPage(pageUrl, options.extractor || ytDlpJson);
+    return resolveExtractorPage(pageUrl, options);
   }
   const bilibiliMatch = new URL(pageUrl).pathname.match(BILIBILI_PATH);
   if (bilibiliMatch) {
-    const resolved = await resolveBilibiliPage(
-      pageUrl,
-      bilibiliMatch[1],
-      fetchImpl,
-    );
+    // Bilibili's own API needs no yt-dlp, but offers lower qualities.
+    const resolved = await resolveExtractorPage(pageUrl, options);
     if (resolved.ok) return resolved;
-    return resolveExtractorPage(pageUrl, options.extractor || ytDlpJson);
+    return resolveBilibiliPage(pageUrl, bilibiliMatch[1], fetchImpl);
+  }
+  if (/(?:^|\.)douyin\.com$/i.test(pageHost)) {
+    return resolveDouyinPage(pageUrl, fetchImpl, options.maxHeight);
   }
   const response = await fetchImpl(pageUrl, {
     headers: {
@@ -251,6 +208,7 @@ async function resolvePublicPage(rawUrl, options = {}) {
     return { ok: false, reason: "This post requires login or is not public." };
   }
   const metadata = extractPageMetadata(html);
+  let extractorError = "";
   let candidates = extractCandidates(html, pageUrl);
   if (!candidates.length && !genericProvider && options.extractor !== false) {
     try {
@@ -258,12 +216,9 @@ async function resolvePublicPage(rawUrl, options = {}) {
         pageUrl,
         {
           dumpSingleJson: true,
-          cookies: options.cookieFile,
-          format: pageHost.endsWith("douyin.com")
-            ? "best[vcodec^=h264]/best[vcodec^=avc]/best"
-            : pageHost.endsWith("instagram.com")
-              ? "best[vcodec!=none][acodec!=none]/best"
-              : undefined,
+          format: pageHost.endsWith("instagram.com")
+            ? "best[vcodec!=none][acodec!=none]/best"
+            : undefined,
           noPlaylist: true,
           noWarnings: true,
           skipDownload: true,
@@ -289,14 +244,18 @@ async function resolvePublicPage(rawUrl, options = {}) {
           return Boolean(parsed);
         });
       candidates = [...new Set(candidates)];
-    } catch {
-      // The public extractor can fail when a post is private, removed, or rate-limited.
+    } catch (error) {
+      // Happens when a post is private, removed, or rate-limited.
+      extractorError = error.message;
     }
   }
   if (!candidates.length) {
     return {
       ok: false,
-      reason: "The public page did not expose a complete playable MP4.",
+      reason: pageFailureReason(
+        extractorError,
+        "The public page did not expose a complete playable MP4.",
+      ),
     };
   }
   return {
@@ -337,7 +296,7 @@ async function resolveDirectMedia(url, fetchImpl) {
     ok: true,
     pageUrl: url,
     provider: "direct-media",
-    title: decodeURIComponent(path.basename(new URL(url).pathname)),
+    title: decodeURIComponent(path.parse(new URL(url).pathname).name),
   };
 }
 
@@ -449,15 +408,103 @@ async function resolveInternetArchive(pageUrl, identifier, fetchImpl) {
   };
 }
 
-async function resolveExtractorPage(pageUrl, extractor) {
+const byteSize = (format) =>
+  Number(format?.filesize || format?.filesize_approx) || 0;
+const isH264 = (format) => /^(?:avc|h264)/i.test(format.vcodec || "");
+
+function codecName(vcodec) {
+  if (/^av01/i.test(vcodec)) return "AV1";
+  if (/^(?:hev|hvc|h265)/i.test(vcodec)) return "HEVC";
+  return /^vp0?9/i.test(vcodec) ? "VP9" : "";
+}
+
+// The qualities on offer, best first. `chosen` is what the settings lead to, so
+// it stands for its own height.
+function qualityVariants(formats, chosen, audio, preferH264 = true) {
+  const byHeight = new Map([[Number(chosen.height) || 0, chosen]]);
+  // Formats come worst first, and only separate video can use the same audio.
+  for (const format of audio ? formats || [] : []) {
+    const height = Number(format.height) || 0;
+    const current = byHeight.get(height);
+    if (
+      !height ||
+      current === chosen ||
+      format.ext !== "mp4" ||
+      format.protocol !== "https" ||
+      !/^(?!none)./.test(format.vcodec || "") ||
+      (format.acodec && format.acodec !== "none") ||
+      !parseHttpUrl(format.url) ||
+      (preferH264 && current && isH264(current) && !isH264(format))
+    ) {
+      continue;
+    }
+    byHeight.set(height, format);
+  }
+  return [...byHeight]
+    .sort(([left], [right]) => right - left)
+    .map(([height, format]) => {
+      const codec = codecName(format.vcodec);
+      return {
+        analysis: {
+          height,
+          videoCodec: format.vcodec || "",
+          width: Number(format.width) || 0,
+        },
+        height,
+        label: height
+          ? `${height}p${codec ? ` · ${codec}` : ""}`
+          : "Best available",
+        size: byteSize(format) && byteSize(format) + byteSize(audio),
+        url: format.url,
+      };
+    });
+}
+
+const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
+
+function languageName(code) {
+  try {
+    return languageNames.of(code) || code;
+  } catch {
+    return code;
+  }
+}
+
+// YouTube's own subtitles, then the automatic ones in the spoken language. It
+// also machine-translates those into some 150 more, which are left out.
+function subtitleTracks(info) {
+  const tracks = Object.entries(info.subtitles || {})
+    .filter(([code]) => code !== "live_chat")
+    .map(([code, formats]) => ({
+      auto: false,
+      code,
+      language: formats?.find?.(({ name }) => name)?.name || languageName(code),
+    }));
+  const automatic = info.automatic_captions || {};
+  const spoken =
+    Object.keys(automatic).find((code) => code.endsWith("-orig")) ||
+    (automatic[info.language] ? info.language : "");
+  const language = spoken.replace(/-orig$/, "");
+  if (spoken && !tracks.some(({ code }) => code === language)) {
+    tracks.push({
+      auto: true,
+      code: spoken,
+      language: `${languageName(language)} (automatic)`,
+    });
+  }
+  return tracks;
+}
+
+async function resolveExtractorPage(
+  pageUrl,
+  { extractor = ytDlpJson, maxHeight, preferH264 },
+) {
   try {
     const info = await extractor(
       pageUrl,
       {
         dumpSingleJson: true,
-        format:
-          "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/" +
-          "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        format: mp4Format({ maxHeight, preferH264 }),
         noPlaylist: true,
         noWarnings: true,
         skipDownload: true,
@@ -492,6 +539,7 @@ async function resolveExtractorPage(pageUrl, extractor) {
       };
     }
     const height = Number(video.height) || 0;
+    const variants = qualityVariants(info.formats, video, audio, preferH264);
     return {
       analysis: {
         audioCodec: audio?.acodec || video.acodec || "",
@@ -500,9 +548,9 @@ async function resolveExtractorPage(pageUrl, extractor) {
         videoCodec: video.vcodec || "",
         width: Number(video.width) || 0,
       },
-      candidateSizes: {
-        [video.url]: Number(video.filesize || video.filesize_approx) || 0,
-      },
+      candidateSizes: Object.fromEntries(
+        variants.map((variant) => [variant.url, variant.size]),
+      ),
       candidates: [video.url],
       ok: true,
       pageUrl,
@@ -514,31 +562,27 @@ async function resolveExtractorPage(pageUrl, extractor) {
           "",
       ).replace(/^http:\/\//i, "https://"),
       title: info.title || "",
-      variants: [
-        {
-          height,
-          label: height ? `${height}p` : "Best available",
-          size: Number(video.filesize || video.filesize_approx) || 0,
-          url: video.url,
-        },
-      ],
+      subtitles: new URL(pageUrl).hostname.endsWith("youtube.com")
+        ? subtitleTracks(info)
+        : [],
+      variants,
     };
-  } catch {
+  } catch (error) {
     return {
       ok: false,
-      reason:
+      reason: pageFailureReason(
+        error.message,
         "The extractor could not resolve this page. It may be unsupported, private, restricted, or rate-limited.",
+      ),
     };
   }
 }
 
 async function resolveBilibiliPage(pageUrl, bvid, fetchImpl) {
+  // This API refuses requests that claim to be a browser without being one.
   const headers = {
     Accept: "application/json",
     Referer: pageUrl,
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
   };
   const viewResponse = await fetchImpl(
     `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`,
@@ -626,6 +670,131 @@ async function resolveBilibiliPage(pageUrl, bvid, fetchImpl) {
     thumbnail: String(view.data.pic || "").replace(/^http:\/\//i, "https://"),
     title: view.data.title || "",
     variants,
+  };
+}
+
+// Douyin's desktop site needs signed requests, and sends anonymous visitors of
+// many videos to its feed instead. The share page meant for phones carries the
+// video's details in plain JSON.
+const DOUYIN_MOBILE_AGENT =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+const DOUYIN_SHARE_PATH = /^\/share\/video\/(\d+)\/?$/;
+const DOUYIN_VIDEO_URI = /^[A-Za-z0-9_-]+$/;
+
+// A short link answers with a redirect to the video's share page.
+async function douyinVideoId(pageUrl, fetchImpl) {
+  const parsed = new URL(pageUrl);
+  const direct = parsed.pathname.match(DOUYIN_PATH)?.[1];
+  if (direct) return direct;
+  const response = await fetchImpl(pageUrl, {
+    headers: { "User-Agent": DOUYIN_MOBILE_AGENT },
+    redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
+  });
+  const target = parseHttpUrl(
+    new URL(response.headers?.get?.("location") || "", pageUrl).href,
+  );
+  return (
+    (target &&
+      /(?:^|\.)(?:iesdouyin|douyin)\.com$/i.test(target.hostname) &&
+      (target.pathname.match(DOUYIN_SHARE_PATH) ||
+        target.pathname.match(DOUYIN_PATH))?.[1]) ||
+    ""
+  );
+}
+
+// The share page's post, or why there is none.
+function readDouyinPost(html, videoId) {
+  const json = html.match(
+    /window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*<\/script>/,
+  )?.[1];
+  let data = null;
+  try {
+    data = json ? JSON.parse(json) : null;
+  } catch {
+    // Reported below like a page without the data.
+  }
+  const info = Object.values(data?.loaderData || {}).find(
+    (entry) => entry?.videoInfoRes,
+  )?.videoInfoRes;
+  if (!info) return { reason: "Douyin's share page could not be read." };
+  const post = (info.item_list || []).find(
+    (item) => String(item?.aweme_id) === videoId,
+  );
+  if (!post) {
+    return {
+      reason: (info.filter_list || []).length
+        ? "This Douyin video was removed or is not public."
+        : "Douyin did not return this video.",
+    };
+  }
+  if (post.images?.length) {
+    return { reason: "Douyin photo posts are not supported." };
+  }
+  return { post };
+}
+
+function douyinRatio(maxHeight) {
+  const height = Number(maxHeight) || 0;
+  if (!height || height >= 1080) return "1080p";
+  return height >= 720 ? "720p" : "540p";
+}
+
+async function resolveDouyinPage(pageUrl, fetchImpl, maxHeight) {
+  let videoId;
+  let html;
+  try {
+    videoId = await douyinVideoId(pageUrl, fetchImpl);
+    if (!videoId) {
+      return {
+        ok: false,
+        reason: "This Douyin link does not lead to a video.",
+      };
+    }
+    const response = await fetchImpl(
+      `https://www.iesdouyin.com/share/video/${videoId}/`,
+      {
+        headers: {
+          Accept: "text/html,application/xhtml+xml",
+          "User-Agent": DOUYIN_MOBILE_AGENT,
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!response.ok) {
+      return {
+        ok: false,
+        reason: `Douyin's share page returned HTTP ${response.status}.`,
+      };
+    }
+    html = await response.text();
+  } catch {
+    return { ok: false, reason: "Douyin could not be reached." };
+  }
+  const { post, reason } = readDouyinPost(html, videoId);
+  if (!post) return { ok: false, reason };
+  const uri = String(post.video?.play_addr?.uri || "");
+  if (!DOUYIN_VIDEO_URI.test(uri)) {
+    return { ok: false, reason: "Douyin did not expose a playable video." };
+  }
+  // `play` is the original upload; the `playwm` the page links is watermarked.
+  const url =
+    "https://aweme.snssdk.com/aweme/v1/play/?" +
+    new URLSearchParams({
+      video_id: uri,
+      ratio: douyinRatio(maxHeight),
+      line: "0",
+    });
+  const cover = post.video?.cover?.url_list?.find((item) => parseHttpUrl(item));
+  return {
+    candidateTypes: { [url]: "video/mp4" },
+    candidates: [url],
+    ok: true,
+    pageUrl: `https://www.douyin.com/video/${videoId}`,
+    provider: "douyin",
+    thumbnail: String(cover || "").replace(/^http:\/\//i, "https://"),
+    title: String(post.desc || "").trim() || `Douyin video ${videoId}`,
   };
 }
 

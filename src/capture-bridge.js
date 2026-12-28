@@ -11,6 +11,8 @@ const { needsBoundedRanges } = require("./media-headers");
 const { classifyMedia, parseHttpUrl } = require("./policy");
 const { NOTHING_READ, READ_ONE_FRAME } = require("./media-check");
 const { resolvePublicPage } = require("./page-resolver");
+const { normalizeDomainList } = require("./provider-registry");
+const { limitRate } = require("./rate-limit");
 const { decodePlaylist, decodeSegment } = require("./reanime-resolver");
 
 const DEFAULT_BRIDGE_PORT = 48_731;
@@ -59,7 +61,13 @@ async function fetchRange(url, headers, start, end, signal) {
 
 // Serves the client one continuous response while only ever asking upstream
 // for bounded ranges.
-async function proxyInBoundedRanges(url, headers, request, response, signal) {
+async function proxyInBoundedRanges(
+  { limiter, url },
+  headers,
+  request,
+  response,
+  signal,
+) {
   const asked = String(request.headers.range || "").match(
     /^bytes=(\d+)-(\d*)$/i,
   );
@@ -107,7 +115,8 @@ async function proxyInBoundedRanges(url, headers, request, response, signal) {
       offset += chunk.body.length;
     }
   }
-  await pipeline(Readable.from(chunks(), { objectMode: false }), response);
+  const media = limiter ? limitRate(chunks(), limiter) : chunks();
+  await pipeline(Readable.from(media, { objectMode: false }), response);
 }
 
 function isAllowedOrigin(origin) {
@@ -214,6 +223,8 @@ function startCaptureBridge(
   bridgeOptions = {},
 ) {
   const commands = [];
+  // When each paired extension last checked in, and its version.
+  const extensions = new Map();
   const mediaProxies = new Map();
   const sockets = new Set();
   const proxyTtlMs = bridgeOptions.proxyTtlMs || PROXY_TTL_MS;
@@ -458,7 +469,7 @@ function startCaptureBridge(
         return;
       }
       const headers = {
-        Referer: proxy.pageUrl,
+        ...(proxy.pageUrl ? { Referer: proxy.pageUrl } : {}),
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
           "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
@@ -474,7 +485,7 @@ function startCaptureBridge(
       });
       if (needsBoundedRanges(proxy.pageUrl)) {
         proxyInBoundedRanges(
-          proxy.url,
+          proxy,
           headers,
           request,
           response,
@@ -527,7 +538,12 @@ function startCaptureBridge(
             response.end();
             return;
           }
-          const stream = Readable.fromWeb(upstream.body);
+          const body = Readable.fromWeb(upstream.body);
+          const stream = proxy.limiter
+            ? Readable.from(limitRate(body, proxy.limiter), {
+                objectMode: false,
+              })
+            : body;
           stream.on("error", (error) => {
             if (error?.name !== "AbortError" && !response.destroyed) {
               response.destroy(error);
@@ -558,7 +574,8 @@ function startCaptureBridge(
         return;
       }
       response.writeHead(204, {
-        "Access-Control-Allow-Headers": "content-type,x-media-scout-pairing",
+        "Access-Control-Allow-Headers":
+          "content-type,x-media-scout-pairing,x-media-scout-version",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Max-Age": "600",
@@ -648,10 +665,21 @@ function startCaptureBridge(
         });
         return;
       }
+      extensions.set(request.headers["x-media-scout-pairing"] || origin, {
+        seenAt: Date.now(),
+        version: String(request.headers["x-media-scout-version"] || ""),
+      });
       json(
         response,
         200,
-        { commands: commands.splice(0, commands.length), ok: true },
+        {
+          // Lets the extension report pages here that have no media playing.
+          authorizedDomains: normalizeDomainList(
+            bridgeOptions.getAuthorizedDomains?.(),
+          ),
+          commands: commands.splice(0, commands.length),
+          ok: true,
+        },
         origin,
       );
       return;
@@ -883,7 +911,11 @@ function startCaptureBridge(
                 url: `http://127.0.0.1:${server.address().port}/media/${token}/video.mp4`,
               };
             });
-            deliveredUrl = deliveredVariants[0]?.url || deliveredUrl;
+            const chosen = sourceVariants.findIndex(
+              (variant) => variant.url === parsed.href,
+            );
+            deliveredUrl =
+              deliveredVariants[Math.max(chosen, 0)]?.url || deliveredUrl;
             if (resolved.analysis?.audioSourceUrl) {
               const audioToken = crypto.randomUUID();
               mediaProxies.set(audioToken, {
@@ -945,15 +977,30 @@ function startCaptureBridge(
     for (const socket of sockets) socket.destroy();
     sockets.clear();
   };
+  // Of the extensions running now; they check in at least every 30 seconds.
+  server.extensionVersions = () =>
+    [...extensions.values()]
+      .filter(({ seenAt }) => Date.now() - seenAt < 60_000)
+      .map(({ version }) => version);
   server.isPaired = () => Boolean(pairedOrigin) || pairedByCode;
 
-  server.proxyMedia = (url, pageUrl, filename = "video.mp4") => {
+  // For the app's own downloads, which can outlast the usual expiry.
+  server.proxyMedia = (
+    url,
+    pageUrl,
+    filename = "video.mp4",
+    limiter = null,
+  ) => {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    let target = { pageUrl, url };
+    if (url.startsWith(`${origin}/`)) {
+      // Already a local link, so read from what it stands for.
+      target = mediaProxies.get(url.match(/\/media\/([a-f0-9-]+)\//i)?.[1]);
+      if (!target) return url;
+    }
     const token = crypto.randomUUID();
-    mediaProxies.set(token, { createdAt: Date.now(), pageUrl, url });
-    return (
-      `http://127.0.0.1:${server.address().port}` +
-      `/media/${token}/${encodeURIComponent(filename)}`
-    );
+    mediaProxies.set(token, { ...target, createdAt: Infinity, limiter });
+    return `${origin}/media/${token}/${encodeURIComponent(filename)}`;
   };
 
   server.enqueueCommand = (command) => {

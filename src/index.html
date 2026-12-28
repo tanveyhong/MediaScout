@@ -118,7 +118,7 @@
                 id="batchUrls"
                 rows="1"
                 aria-label="Paste URLs"
-                placeholder="Paste a URL and press Enter (Shift+Enter for more lines)"
+                placeholder="Paste or drop URLs or a YouTube playlist, then press Enter"
               ></textarea>
               <button id="batchCaptureButton" class="primary-button">
                 Add
@@ -179,6 +179,9 @@
             <div class="history-actions">
               <button id="pauseAllDownloads" class="quiet-button">
                 Pause active
+              </button>
+              <button id="cancelAllDownloads" class="quiet-button">
+                Cancel all
               </button>
               <button id="clearHistoryButton" class="quiet-button">
                 Clear history
@@ -265,8 +268,8 @@
                   video</label
                 >
                 <label
-                  ><input id="audioOnly" type="checkbox" /> Audio-only
-                  downloads</label
+                  ><input id="audioOnly" type="checkbox" /> Audio-only downloads
+                  (MP3)</label
                 >
                 <label>
                   Maximum quality
@@ -315,9 +318,14 @@
                   />
                 </label>
                 <label>
-                  Speed limit (KB/s, 0 for unlimited)
+                  Speed limit per download (KB/s, 0 for unlimited; HLS streams
+                  are not limited)
                   <input id="speedLimitKbps" type="number" min="0" step="100" />
                 </label>
+                <label
+                  ><input id="autoUpdateYtDlp" type="checkbox" /> Keep the video
+                  extractor (yt-dlp) up to date</label
+                >
                 <label>
                   Filename template
                   <input id="filenameTemplate" value="{title}" />
@@ -533,6 +541,9 @@
           </header>
           <div id="diagnosticsContent" class="diagnostics-grid">Loading…</div>
           <div class="update-controls">
+            <button id="updateYtDlp" class="quiet-button">
+              Update video extractor
+            </button>
             <button id="checkForUpdates" class="quiet-button">
               Check for updates
             </button>
@@ -576,12 +587,17 @@
             </div>
           </div>
         </div>
-        <label class="quality-control">
+        <div class="quality-control">
           <select
             class="quality-select"
             aria-label="Choose media quality"
           ></select>
-        </label>
+          <select
+            class="quality-select subtitle-select"
+            aria-label="Choose subtitles"
+            hidden
+          ></select>
+        </div>
         <div class="media-actions">
           <button class="download-button primary-button">
             <span class="download-icon"></span
@@ -650,6 +666,37 @@
         </button>
       </div>
     </dialog>
+    <dialog id="playlistDialog" class="playlist-dialog">
+      <header>
+        <h2 id="playlistTitle">Playlist</h2>
+        <p id="playlistNote"></p>
+      </header>
+      <div class="playlist-options">
+        <label
+          ><input id="playlistSelectAll" type="checkbox" /> Select all</label
+        >
+        <select
+          id="playlistQuality"
+          class="quality-select"
+          aria-label="Choose quality"
+        >
+          <option value="">Quality from Settings</option>
+          <option value="2160">Up to 2160p</option>
+          <option value="1440">Up to 1440p</option>
+          <option value="1080">Up to 1080p</option>
+          <option value="720">Up to 720p</option>
+          <option value="480">Up to 480p</option>
+          <option value="360">Up to 360p</option>
+          <option value="audio">Audio only (MP3)</option>
+        </select>
+      </div>
+      <div id="playlistEntries" class="playlist-entries"></div>
+      <div class="rights-actions">
+        <button id="playlistCancel" class="quiet-button">Cancel</button>
+        <button id="playlistSave" class="primary-button">Save</button>
+      </div>
+    </dialog>
+    <script src="playlist-dialog.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>
