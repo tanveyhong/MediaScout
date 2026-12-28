@@ -1,6 +1,6 @@
 # Media Scout
 
-Media Scout is a Windows desktop MVP that resolves supported public post URLs into complete
+Media Scout is a Windows desktop app that resolves supported public post URLs into complete
 media files. It is intended for media the user owns, public-domain media, or sources whose
 rights holder explicitly permits downloading.
 
@@ -10,7 +10,8 @@ audio/video preview before its link is copied or the file is saved.
 ## Features
 
 - Download queue with cancellation, supported direct-download pausing, automatic
-  reconnection, progress, completion notifications, and persistent history.
+  reconnection, progress, completion notifications, and persistent history. Waiting downloads
+  can be dragged into a new order or sent to the front with **Download next**.
 - YouTube playlists and channels: paste the link and pick which videos to save.
 - Quality, audio-only and subtitle choices for each video.
 - Expired media links are refreshed from their page, and failed downloads say why and can be
@@ -18,6 +19,9 @@ audio/video preview before its link is copied or the file is saved.
 - Batch URL capture by pasting or dropping links, quality/codec/file-size preferences, and audio-only (MP3)
   downloads. A link you copy appears in the link bar when you switch to the app (or is collected in the
   background, or ignored: your choice), and Ctrl+V outside a text field adds copied links straight away.
+- A browser companion (Edge, Chrome, Opera GX) that sends the videos you play to the app, and
+  lets you send a page, a link or a video yourself: from its popup, the right-click menu, or
+  Alt+Shift+M. See [the companion's README](browser-extension/README.md).
 - One-click pairing: the companion asks, and you approve it in the desktop app.
 - After an app update, the companion reloads itself into the new version when it runs from the app's folder.
 - A warning when the browser extension is older than the app.
@@ -60,22 +64,28 @@ pnpm test:local
 page, and serves a generated WAV tone. Confirm that one result is detected and that Preview,
 Copy, and Save behave correctly. Close Media Scout to stop the local server.
 
-## Automatic Edge / Chrome / Opera GX public-page resolving
+## The browser companion (Edge, Chrome, Opera GX)
 
-Media Scout starts a local capture bridge on `127.0.0.1:48731`. To connect a development
-browser:
+Media Scout starts a local capture bridge on `127.0.0.1:48731` (`48732` for a development
+copy started with `pnpm dev`). To connect a browser:
 
-1. Open `edge://extensions` or `chrome://extensions`.
+1. Open `edge://extensions`, `chrome://extensions` or `opera://extensions`.
 2. Enable Developer mode.
-3. Choose **Load unpacked**.
-4. Select the `browser-extension` folder of this repository.
-5. Open the companion popup, click **Connect**, then click **Allow** in Media Scout.
-6. Keep Media Scout open and play a supported public video.
+3. Choose **Load unpacked**, and select the companion folder that comes with the installed app:
+   `%LOCALAPPDATA%\Programs\Media Scout\resources\app.asar.unpacked\browser-extension`.
+   **Settings → Extension → Open folder** in Media Scout opens it. Load the repository's
+   `browser-extension` folder instead only while developing the companion: it changes with
+   whatever branch is checked out.
+4. Open the companion popup, click **Connect**, then click **Allow** in Media Scout.
+5. Keep Media Scout open and play a supported public video.
 
-The companion sends a page to the local resolver only when media is found on it, when it is a
-supported page or on one of your authorized domains, or when you ask for a capture. It sends the
-page URL, title, thumbnail and media links—never browser cookies. Complete results appear in the Capture shelf and Captures library. Private posts,
-login-only content and DRM-protected media remain unsupported.
+Loaded from the app's folder, the companion updates itself after each app update.
+
+The companion sends a page only when media is found on it, when it is a supported page or on
+one of your authorized domains, or when you send it yourself. Turning off **Send videos I
+play** in its popup leaves only what you send yourself. It sends the page URL, title,
+thumbnail and media links, never browser cookies. Results appear on the Shelf and in the
+Library. Private posts, login-only content and DRM-protected media remain unsupported.
 
 ## Additional authorized sources
 
@@ -110,10 +120,19 @@ committing the change, and pushing the matching `v<version>` tag. `electron-upda
 release metadata and blockmaps for differential downloads when possible; users do not need
 to uninstall and reinstall the app manually.
 
-For Authenticode signing, configure these GitHub Actions secrets:
+Releases are unsigned until one of these is configured in the repository's GitHub Actions
+settings, which removes the Windows SmartScreen "unknown publisher" warning:
 
-- `WINDOWS_CERTIFICATE`: base64-encoded `.pfx` certificate or a supported certificate URL.
-- `WINDOWS_CERTIFICATE_PASSWORD`: the certificate password.
+- **A code-signing certificate (`.pfx`)**: secrets `WINDOWS_CERTIFICATE` (the base64-encoded
+  `.pfx`, or a supported certificate URL) and `WINDOWS_CERTIFICATE_PASSWORD`.
+- **Azure Trusted Signing**: secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+  `AZURE_CLIENT_SECRET` for an app registration with the _Trusted Signing Certificate Profile
+  Signer_ role, and variables `AZURE_SIGNING_ENDPOINT` (such as
+  `https://eus.codesigning.azure.net`), `AZURE_SIGNING_ACCOUNT`, `AZURE_CERTIFICATE_PROFILE`
+  and `AZURE_PUBLISHER_NAME` (the certificate's subject common name).
+
+The release fails if only some of either set is configured, or both are. A signed installer's
+signature is checked before the release is published.
 
 For Microsoft Store submission, package the tested application as MSIX or use the Store's
 supported Win32 installer submission path. Replace the placeholder app ID, author, branding,

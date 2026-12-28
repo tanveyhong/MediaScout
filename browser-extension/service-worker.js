@@ -268,17 +268,34 @@ function browserSafe(url) {
   }
 }
 
+// Sends what the browser saw on a page. Pages nobody asked to send go only when
+// the user lets the extension send on its own, and when the app can use them.
 async function resolvePage(pageUrl, media = {}) {
   if (!isWebPage(pageUrl)) return false;
+  if (!media.requested) {
+    const { autoSend = true } = await chrome.storage.local.get("autoSend");
+    if (!autoSend) return false;
+  }
   // The app only hears about pages it can use, not everything that is visited.
   if (!media.requested && !media.mediaUrl && !media.manifestText) {
     const { authorizedDomains } =
       await chrome.storage.local.get("authorizedDomains");
     if (!resolvablePage(pageUrl, authorizedDomains)) return false;
   }
+  return (await sendToApp(pageUrl, media)).ok;
+}
+
+// What the app made of a page: { ok, count } or { ok: false, message }.
+async function sendToApp(pageUrl, media = {}) {
+  if (!isWebPage(pageUrl)) {
+    return { ok: false, message: "Only web pages can be sent." };
+  }
   const key = pageKey(pageUrl, media.mediaUrl);
   const previous = sentKeys.get(key) || 0;
-  if (Date.now() - previous < 30_000) return false;
+  // Asking again is always allowed; finds from playback are sent once.
+  if (!media.requested && Date.now() - previous < 30_000) {
+    return { ok: false, message: "Already sent." };
+  }
   sentKeys.set(key, Date.now());
 
   try {
@@ -299,16 +316,83 @@ async function resolvePage(pageUrl, media = {}) {
       }),
     });
     await chrome.storage.local.set({
-      bridgeOnline: response.ok,
+      bridgeOnline: true,
       lastCaptureAt: response.ok ? Date.now() : 0,
     });
     if (!response.ok) sentKeys.delete(key);
-    return response.ok;
+    const body = await response.json().catch(() => ({}));
+    if (media.tabId >= 0) await markTab(media.tabId, response.ok);
+    if (response.ok) return { count: body.count || 0, ok: true };
+    return {
+      message:
+        response.status === 403
+          ? "Connect this browser to Media Scout first."
+          : body.reason || body.message || "Media Scout could not use this.",
+      ok: false,
+    };
   } catch {
     sentKeys.delete(key);
     await chrome.storage.local.set({ bridgeOnline: false });
-    return false;
+    if (media.tabId >= 0) await markTab(media.tabId, false);
+    return { message: "Media Scout is not running.", offline: true, ok: false };
   }
+}
+
+// The toolbar icon shows, for each tab, whether Media Scout got its page.
+async function markTab(tabId, ok) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({
+      color: ok ? "#16a34a" : "#dc2626",
+      tabId,
+    });
+    await chrome.action.setBadgeText({ tabId, text: ok ? "✓" : "!" });
+    await chrome.action.setTitle({
+      tabId,
+      title: ok ? "Sent to Media Scout" : "Media Scout could not use this page",
+    });
+  } catch {
+    // The tab closed.
+  }
+}
+
+async function clearTabMark(tabId) {
+  try {
+    await chrome.action.setBadgeText({ tabId, text: "" });
+    await chrome.action.setTitle({ tabId, title: "Media Scout Companion" });
+  } catch {
+    // The tab closed.
+  }
+}
+
+// What a tab is playing: the page's own report and the requests seen for it.
+async function tabCapture(tab) {
+  const payload = await chrome.tabs
+    .sendMessage(tab.id, { type: "capture-now" })
+    .catch(() => ({}));
+  const networkMedia = preferredMediaUrl(tab.id, payload?.mediaUrl);
+  const allCandidates = combinedMediaCandidates(tab.id, payload);
+  return {
+    candidates: [...new Set([networkMedia, ...allCandidates])].filter((url) =>
+      /^https?:/i.test(url),
+    ),
+    media: {
+      ...payload,
+      mediaCandidates: allCandidates,
+      mediaUrl: networkMedia,
+      tabId: tab.id,
+    },
+    pageUrl: tab.url || payload?.pageUrl || "",
+  };
+}
+
+async function activeTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id ? tab : null;
+}
+
+async function sendTab(tab) {
+  const { media, pageUrl } = await tabCapture(tab);
+  return sendToApp(pageUrl, { ...media, requested: true });
 }
 
 // Runs here, not in the popup: the popup closes as soon as the app takes focus.
@@ -363,31 +447,54 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     pairWithApp(message.port);
     return;
   }
-  if (message?.type === "capture-active") {
+  const fromPopup = sender.url === chrome.runtime.getURL("popup.html");
+  if (fromPopup && message?.type === "scan-active") {
     (async () => {
-      const [tab] = await chrome.tabs.query({
-        active: true,
-        currentWindow: true,
-      });
-      if (!tab?.id) {
-        sendResponse({ ok: false, candidates: [] });
+      const tab = await activeTab();
+      if (!tab || !isWebPage(tab.url || "")) {
+        sendResponse({ candidates: [], page: null });
         return;
       }
-      const payload = await chrome.tabs
-        .sendMessage(tab.id, { type: "capture-now" })
-        .catch(() => ({}));
-      const networkMedia = preferredMediaUrl(tab.id, payload?.mediaUrl);
-      const allCandidates = combinedMediaCandidates(tab.id, payload);
-      const candidates = [...new Set([networkMedia, ...allCandidates])].filter(
-        (url) => /^https?:/i.test(url),
+      const { authorizedDomains = [] } =
+        await chrome.storage.local.get("authorizedDomains");
+      const { candidates } = await tabCapture(tab);
+      sendResponse({
+        candidates,
+        page: {
+          favIconUrl: tab.favIconUrl || "",
+          resolvable: resolvablePage(tab.url, authorizedDomains),
+          title: tab.title || "",
+          url: tab.url,
+        },
+      });
+    })();
+    return true;
+  }
+  if (fromPopup && message?.type === "send-page") {
+    (async () => {
+      const tab = await activeTab();
+      sendResponse(
+        tab ? await sendTab(tab) : { message: "No page to send.", ok: false },
       );
-      sendResponse({ ok: candidates.length > 0, candidates });
-      resolvePage(tab.url || payload?.pageUrl || "", {
-        ...payload,
-        mediaCandidates: allCandidates,
-        mediaUrl: networkMedia,
-        requested: true,
-      }).catch(() => {});
+    })();
+    return true;
+  }
+  if (fromPopup && message?.type === "send-media") {
+    (async () => {
+      const tab = await activeTab();
+      if (!tab || !browserSafe(message.url)) {
+        sendResponse({ message: "This link cannot be sent.", ok: false });
+        return;
+      }
+      sendResponse(
+        await sendToApp(tab.url || "", {
+          mediaCandidates: [message.url],
+          mediaUrl: message.url,
+          requested: true,
+          tabId: tab.id,
+          title: tab.title || "",
+        }),
+      );
     })();
     return true;
   }
@@ -398,6 +505,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     ...message,
     mediaCandidates: allCandidates,
     mediaUrl: networkMedia,
+    tabId: sender.tab?.id ?? -1,
   });
 });
 
@@ -406,20 +514,13 @@ async function captureSupportedTab(tabId, tabUrl = "") {
     ? { id: tabId, url: tabUrl }
     : await chrome.tabs.get(tabId).catch(() => null);
   if (!tab?.id || !isWebPage(tab.url || "")) return;
-  const payload = await chrome.tabs
-    .sendMessage(tab.id, { type: "capture-now" })
-    .catch(() => ({}));
-  const networkMedia = preferredMediaUrl(tab.id, payload?.mediaUrl);
-  const allCandidates = combinedMediaCandidates(tab.id, payload);
-  await resolvePage(tab.url || payload?.pageUrl || "", {
-    ...payload,
-    mediaCandidates: allCandidates,
-    mediaUrl: networkMedia,
-    tabId: tab.id,
-  });
+  const { media, pageUrl } = await tabCapture(tab);
+  await resolvePage(pageUrl, media);
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  // A new page in the tab has not been sent yet.
+  if (typeof changeInfo.url === "string") clearTabMark(tabId);
   if (
     (changeInfo.status === "complete" || typeof changeInfo.url === "string") &&
     isWebPage(changeInfo.url || tab.url || "")
@@ -459,23 +560,8 @@ async function pollCommands() {
         } else if (command.type === "open-media" && browserSafe(command.url)) {
           await chrome.tabs.create({ active: true, url: command.url });
         } else if (command.type === "capture-active") {
-          const [tab] = await chrome.tabs.query({
-            active: true,
-            currentWindow: true,
-          });
-          if (tab?.id) {
-            const payload = await chrome.tabs
-              .sendMessage(tab.id, { type: "capture-now" })
-              .catch(() => ({}));
-            const networkMedia = preferredMediaUrl(tab.id, payload?.mediaUrl);
-            const allCandidates = combinedMediaCandidates(tab.id, payload);
-            await resolvePage(tab.url || payload?.pageUrl || "", {
-              ...payload,
-              mediaCandidates: allCandidates,
-              mediaUrl: networkMedia,
-              requested: true,
-            });
-          }
+          const tab = await activeTab();
+          if (tab) await sendTab(tab);
         }
       }
       await chrome.storage.local.set({
@@ -490,6 +576,51 @@ async function pollCommands() {
     pollTimer = setTimeout(pollCommands, 1500);
   }
 }
+
+// Right-click: send a link, a video or the page to Media Scout.
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      contexts: ["link"],
+      id: "send-link",
+      title: "Send link to Media Scout",
+    });
+    chrome.contextMenus.create({
+      contexts: ["video", "audio"],
+      id: "send-media",
+      title: "Send this video to Media Scout",
+    });
+    chrome.contextMenus.create({
+      contexts: ["page"],
+      id: "send-page",
+      title: "Send this page to Media Scout",
+    });
+  });
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (!tab?.id) return;
+  if (info.menuItemId === "send-link") {
+    sendToApp(info.linkUrl || "", { requested: true, tabId: tab.id });
+  } else if (info.menuItemId === "send-media" && browserSafe(info.srcUrl)) {
+    sendToApp(tab.url || info.pageUrl || "", {
+      mediaCandidates: [info.srcUrl],
+      mediaUrl: info.srcUrl,
+      requested: true,
+      tabId: tab.id,
+      title: tab.title || "",
+    });
+  } else {
+    // Players that stream from blob: links are read from the page instead.
+    sendTab(tab);
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== "send-page") return;
+  const tab = await activeTab();
+  if (tab) await sendTab(tab);
+});
 
 // Chrome suspends an idle worker, which stops the poll loop. The alarm wakes it
 // so a freshly opened Media Scout reconnects without any browsing activity.

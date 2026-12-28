@@ -11,15 +11,26 @@ const source = fs.readFileSync(
   "utf8",
 );
 
-function loadWorker(storage = {}, commands = []) {
+const ADDED = { body: { count: 1, ok: true }, ok: true, status: 202 };
+
+function loadWorker(storage = {}, commands = [], resolved = ADDED) {
   const sent = [];
   const reloads = [];
+  const badges = [];
   const event = { addListener() {} };
   const context = vm.createContext({
     chrome: {
+      action: {
+        setBadgeBackgroundColor: async () => {},
+        setBadgeText: async (badge) => badges.push(badge),
+        setTitle: async () => {},
+      },
       alarms: { create() {}, onAlarm: event },
+      commands: { onCommand: event },
+      contextMenus: { onClicked: event },
       runtime: {
         getManifest: () => ({ version: "1.2.3" }),
+        onInstalled: event,
         reload: () => reloads.push(true),
         onMessage: event,
       },
@@ -34,7 +45,10 @@ function loadWorker(storage = {}, commands = []) {
     },
     clearTimeout() {},
     fetch: async (url, options) => {
-      if (url.endsWith("/resolve")) sent.push(JSON.parse(options.body).pageUrl);
+      if (url.endsWith("/resolve")) {
+        sent.push(JSON.parse(options.body).pageUrl);
+        return { json: async () => resolved.body, ...resolved };
+      }
       return {
         json: async () => ({
           authorizedDomains: ["owner.example"],
@@ -48,7 +62,9 @@ function loadWorker(storage = {}, commands = []) {
   });
   vm.runInContext(source, context);
   return {
+    badges,
     poll: context.pollCommands,
+    send: context.sendToApp,
     reloads,
     report: context.resolvePage,
     sent,
@@ -117,4 +133,49 @@ test("reloads once for each newer version the app comes with", async () => {
   commands.push({ type: "reload", version: "1.3.0" });
   await poll();
   assert.equal(reloads.length, 1);
+});
+
+test("sends nothing on its own when automatic sending is off", async () => {
+  const page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+  const { report, send, sent } = loadWorker({ autoSend: false });
+  assert.equal(await report(page), false);
+  assert.equal(
+    await report(page, { mediaUrl: "https://cdn.example/a.mp4" }),
+    false,
+  );
+  assert.deepEqual(sent, []);
+  assert.equal((await send(page, { requested: true })).ok, true);
+  assert.deepEqual(sent, [page]);
+});
+
+test("sends a page again when asked, but a playing video only once", async () => {
+  const page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+  const { report, send, sent } = loadWorker();
+  assert.equal(await report(page), true);
+  assert.equal(await report(page), false);
+  assert.deepEqual(
+    { ...(await send(page, { requested: true })) },
+    {
+      count: 1,
+      ok: true,
+    },
+  );
+  assert.equal(sent.length, 2);
+});
+
+test("says why the app could not use a page, and marks its tab", async () => {
+  const { badges, send } = loadWorker({}, [], {
+    body: { ok: false, reason: "This post is private." },
+    ok: false,
+    status: 422,
+  });
+  const result = await send("https://www.instagram.com/p/abc/", {
+    requested: true,
+    tabId: 7,
+  });
+  assert.deepEqual(
+    { ...result },
+    { message: "This post is private.", ok: false },
+  );
+  assert.deepEqual({ ...badges.at(-1) }, { tabId: 7, text: "!" });
 });

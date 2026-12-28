@@ -12,3 +12,8 @@
     CreateShortCut "$DESKTOP\${SHORTCUT_NAME}.lnk" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
   !endif
 !macroend
+
+; The companion's media-scout:// link, which the app registers when it runs.
+!macro customUnInstall
+  DeleteRegKey HKCU "Software\Classes\media-scout"
+!macroend

@@ -21,6 +21,55 @@ export function showQueueProgress(url, text) {
   if (status) status.textContent = text;
 }
 
+const ordinal = (number) =>
+  `${number}${{ 1: "st", 2: "nd", 3: "rd" }[number % 100 > 10 && number % 100 < 14 ? 0 : number % 10] || "th"}`;
+
+const CHEVRONS = { down: "m6 9 6 6 6-6", up: "m6 15 6-6 6 6" };
+
+function moveButton(direction) {
+  const button = element("button", "", "icon-button");
+  const label = direction === "up" ? "Move up" : "Move down";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${CHEVRONS[direction]}"/></svg>`;
+  return button;
+}
+
+async function moveJob(id, where) {
+  await window.mediaScout.reorderDownload(id, where);
+  await refreshDownloadQueue();
+}
+
+function queuedCard(job, position, count) {
+  const card = element("article", "", "history-card queue-card");
+  card.draggable = true;
+  card.dataset.jobId = job.id;
+  card.dataset.position = String(position);
+  const details = element("div");
+  details.append(
+    element("strong", job.title || new URL(job.url).hostname),
+    element(
+      "small",
+      position ? `Queued · ${ordinal(position + 1)} in line` : "Up next",
+    ),
+  );
+  const actions = element("div", "", "history-actions");
+  if (position > 0) {
+    const next = element("button", "Download next", "quiet-button");
+    next.addEventListener("click", () => moveJob(job.id, "top"));
+    actions.append(next);
+  }
+  for (const direction of ["up", "down"]) {
+    const button = moveButton(direction);
+    button.disabled =
+      direction === "up" ? position === 0 : position === count - 1;
+    button.addEventListener("click", () => moveJob(job.id, direction));
+    actions.append(button);
+  }
+  card.append(details, actions);
+  return card;
+}
+
 async function refreshDownloadQueue() {
   const queue = await window.mediaScout.getDownloadQueue();
   const jobs = [...queue.active, ...queue.queued];
@@ -28,40 +77,68 @@ async function refreshDownloadQueue() {
   queueProgress.clear();
   pauseAllDownloadsButton.hidden = !queue.active.length;
   cancelAllDownloadsButton.hidden = !jobs.length;
-  for (const job of jobs) {
+  for (const job of queue.active) {
     const card = element("article", "", "history-card");
     const details = element("div");
     details.append(
       element("strong", job.title || new URL(job.url).hostname),
-      element("small", job.state === "active" ? "Downloading" : "Queued"),
+      element("small", "Downloading"),
     );
-    card.append(details);
-    const actions = element("div", "", "history-actions");
+    queueProgress.set(job.url, details.lastChild);
+    card.append(details, element("div", "", "history-actions"));
+    downloadQueueList.append(card);
+  }
+  queue.queued.forEach((job, position) =>
+    downloadQueueList.append(queuedCard(job, position, queue.queued.length)),
+  );
+  for (const [index, job] of jobs.entries()) {
     const cancel = element("button", "Cancel", "quiet-button");
     cancel.addEventListener("click", () =>
       window.mediaScout.cancelDownload(job.url),
     );
-    if (job.state === "active") {
-      queueProgress.set(job.url, details.lastChild);
-    } else {
-      for (const direction of ["up", "down"]) {
-        const button = element(
-          "button",
-          direction === "up" ? "Move up" : "Move down",
-          "quiet-button",
-        );
-        button.addEventListener("click", async () => {
-          await window.mediaScout.reorderDownload(job.id, direction);
-          await refreshDownloadQueue();
-        });
-        actions.append(button);
-      }
-    }
-    actions.append(cancel);
-    card.append(actions);
-    downloadQueueList.append(card);
+    downloadQueueList.children[index]
+      .querySelector(".history-actions")
+      .append(cancel);
   }
 }
+
+// Waiting downloads can be dragged into a new order. The handlers stop the
+// events here, so the page does not take the drag for a dropped link.
+let draggedJob = null;
+downloadQueueList.addEventListener("dragstart", (event) => {
+  draggedJob = event.target.closest?.(".queue-card");
+  if (!draggedJob) return;
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-media-scout-job", "");
+  draggedJob.classList.add("dragging");
+});
+downloadQueueList.addEventListener("dragend", () => {
+  draggedJob?.classList.remove("dragging");
+  draggedJob = null;
+  for (const card of downloadQueueList.querySelectorAll(".drop-target")) {
+    card.classList.remove("drop-target");
+  }
+});
+downloadQueueList.addEventListener("dragover", (event) => {
+  if (!draggedJob) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.dataTransfer.dropEffect = "move";
+  const target = event.target.closest(".queue-card");
+  for (const card of downloadQueueList.querySelectorAll(".drop-target")) {
+    if (card !== target) card.classList.remove("drop-target");
+  }
+  if (target && target !== draggedJob) target.classList.add("drop-target");
+});
+downloadQueueList.addEventListener("drop", (event) => {
+  if (!draggedJob) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const target = event.target.closest(".queue-card");
+  if (target && target !== draggedJob) {
+    moveJob(draggedJob.dataset.jobId, Number(target.dataset.position));
+  }
+});
 
 const HISTORY_STATES = {
   cancelled: "Cancelled",

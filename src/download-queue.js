@@ -141,15 +141,15 @@ class DownloadQueue {
     }
   }
 
-  move(id, direction) {
+  // Moves a waiting download "up", "down", to the "top", or to a place in line.
+  move(id, where) {
     const index = this.waiting.findIndex((job) => job.id === id);
-    const offset = { down: 1, up: -1 }[direction] || 0;
-    const target = index + offset;
-    if (index < 0 || !offset || !this.waiting[target]) return false;
-    [this.waiting[index], this.waiting[target]] = [
-      this.waiting[target],
-      this.waiting[index],
-    ];
+    const target =
+      { down: index + 1, top: 0, up: index - 1 }[where] ??
+      (Number.isInteger(where) ? where : -1);
+    if (index < 0 || target === index || !this.waiting[target]) return false;
+    const [job] = this.waiting.splice(index, 1);
+    this.waiting.splice(target, 0, job);
     this.save();
     return true;
   }

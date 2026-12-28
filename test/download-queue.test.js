@@ -62,10 +62,24 @@ test("reorders and cancels downloads that are waiting", (t) => {
   const { queued } = queue.list();
   assert.equal(queue.move(queued[1].id, "up"), true);
   assert.equal(queue.move(queued[1].id, "up"), false);
+  assert.equal(queue.move(queued[1].id, "sideways"), false);
+  assert.equal(queue.move(queued[1].id, 5), false);
   assert.deepEqual(saved(), ["a", "c", "b"]);
   assert.equal(queue.cancelWaiting(item("c").url), true);
   assert.equal(queue.cancelWaiting(item("a").url), false);
   assert.deepEqual(saved(), ["a", "b"]);
+});
+
+test("moves a waiting download to the top or to a place in line", (t) => {
+  const { queue, saved } = setup(t);
+  for (const name of ["a", "b", "c", "d"]) queue.enqueue(item(name));
+  const id = (name) =>
+    queue.list().queued.find((job) => job.url === item(name).url).id;
+  assert.equal(queue.move(id("d"), "top"), true);
+  assert.deepEqual(saved(), ["a", "d", "b", "c"]);
+  assert.equal(queue.move(id("d"), "top"), false);
+  assert.equal(queue.move(id("d"), 2), true);
+  assert.deepEqual(saved(), ["a", "b", "c", "d"]);
 });
 
 test("keeps unfinished downloads when closed, and restores them", async (t) => {
