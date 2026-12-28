@@ -11,14 +11,16 @@ const source = fs.readFileSync(
   "utf8",
 );
 
-function loadWorker(storage = {}) {
+function loadWorker(storage = {}, commands = []) {
   const sent = [];
+  const reloads = [];
   const event = { addListener() {} };
   const context = vm.createContext({
     chrome: {
       alarms: { create() {}, onAlarm: event },
       runtime: {
         getManifest: () => ({ version: "1.2.3" }),
+        reload: () => reloads.push(true),
         onMessage: event,
       },
       storage: {
@@ -34,7 +36,10 @@ function loadWorker(storage = {}) {
     fetch: async (url, options) => {
       if (url.endsWith("/resolve")) sent.push(JSON.parse(options.body).pageUrl);
       return {
-        json: async () => ({ authorizedDomains: ["owner.example"] }),
+        json: async () => ({
+          authorizedDomains: ["owner.example"],
+          commands: url.endsWith("/commands") ? commands.splice(0) : [],
+        }),
         ok: true,
       };
     },
@@ -42,7 +47,13 @@ function loadWorker(storage = {}) {
     URL,
   });
   vm.runInContext(source, context);
-  return { report: context.resolvePage, sent, storage };
+  return {
+    poll: context.pollCommands,
+    reloads,
+    report: context.resolvePage,
+    sent,
+    storage,
+  };
 }
 
 test("does not report ordinary pages", async () => {
@@ -91,4 +102,19 @@ test("reports the domains the user authorized in the app", async () => {
   await report("https://media.owner.example/watch/1");
   await report("https://notowner.example/watch/1");
   assert.deepEqual(sent, ["https://media.owner.example/watch/1"]);
+});
+
+test("reloads once for each newer version the app comes with", async () => {
+  const commands = [];
+  const { poll, reloads, storage } = loadWorker({}, commands);
+  // The worker polls once when it starts.
+  await new Promise((resolve) => setImmediate(resolve));
+  commands.push({ type: "reload", version: "1.3.0" });
+  await poll();
+  assert.equal(reloads.length, 1);
+  assert.equal(storage.reloadedFor, "1.3.0");
+  // Still old after the reload: the files it runs from are old too.
+  commands.push({ type: "reload", version: "1.3.0" });
+  await poll();
+  assert.equal(reloads.length, 1);
 });

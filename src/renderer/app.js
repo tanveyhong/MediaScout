@@ -8,7 +8,7 @@ import "./downloads.js";
 import "./library.js";
 import { $, showToast } from "./dom.js";
 import { refreshConnectionStatus, showConfig } from "./settings-view.js";
-import { setShelfLayout, updateCount } from "./shelf.js";
+import { offerCopiedLink, setShelfLayout, updateCount } from "./shelf.js";
 import { state } from "./state.js";
 import { updatePinState } from "./window-controls.js";
 
@@ -22,6 +22,7 @@ async function loadConfig() {
   updatePinState(config.alwaysOnTop);
   setShelfLayout(config.preferences.shelfLayout);
   showConfig(config);
+  if (document.hasFocus()) offerCopiedLink();
 }
 
 window.mediaScout.onNotice(({ message }) => showToast(message));

@@ -3,18 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { app, clipboard, shell } = require("electron");
-const { compareVersions } = require("../versions");
-
-function bundledExtensionVersion(directory) {
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(directory, "manifest.json"), "utf8"),
-    );
-    return { available: true, version: String(manifest.version || "") };
-  } catch {
-    return { available: false, version: "" };
-  }
-}
+const { bundledExtensionVersion, compareVersions } = require("../versions");
 
 // The browser companion: its folder, its connection and its pairing.
 function registerExtensionHandlers(ipcMain, context) {

@@ -48,6 +48,7 @@ const { configureUpdates } = require("./update-service");
 const { refererFor, USER_AGENT } = require("./media-headers");
 const { normalizePublicPage, resolvePublicPage } = require("./page-resolver");
 const { DEFAULT_BRIDGE_PORT, startCaptureBridge } = require("./capture-bridge");
+const { bundledExtensionVersion } = require("./versions");
 
 const MEDIA_PARTITION = "persist:media-scout";
 const DEFAULT_START_URL = "https://archive.org/";
@@ -436,6 +437,8 @@ function launchCaptureBridge() {
       getAuthorizedDomains: () => settings.preferences.authorizedDomains,
       appChannel: APP_CHANNEL,
       appVersion: app.getVersion(),
+      extensionVersion: () =>
+        bundledExtensionVersion(extensionDirectory()).version,
     },
   );
   captureBridge.once("error", () => {
@@ -534,19 +537,30 @@ function createTray() {
   tray.on("double-click", showMainWindow);
 }
 
-// Offers a supported link copied anywhere, when the user turned that on.
+// The links in some text that Media Scout can look up, such as the one in a
+// share message. Long text is cut, as nothing that size is a list of links.
+function supportedLinksIn(text) {
+  const options = { authorizedDomains: settings.preferences.authorizedDomains };
+  const links = String(text)
+    .slice(0, 20_000)
+    .split(/\s+/)
+    .filter(
+      (word) =>
+        word &&
+        (normalizePlaylistUrl(word) || normalizePublicPage(word, options)),
+    );
+  return [...new Set(links)];
+}
+
+// Offers the supported links copied anywhere, when the user chose that.
 function watchClipboard() {
   clipboardTimer = setInterval(() => {
-    if (!settings.preferences.clipboardMonitoring) return;
+    if (settings.preferences.clipboardMode !== "watch") return;
     const value = clipboard.readText().trim();
     if (!value || value === lastClipboardText) return;
     lastClipboardText = value;
-    const supportedUrl =
-      normalizePlaylistUrl(value) ||
-      normalizePublicPage(value, {
-        authorizedDomains: settings.preferences.authorizedDomains,
-      });
-    if (supportedUrl) send("clipboard:suggestion", { url: supportedUrl });
+    const urls = supportedLinksIn(value);
+    if (urls.length) send("clipboard:suggestion", { urls });
   }, 1_500);
 }
 
@@ -667,6 +681,7 @@ registerIpcHandlers(ipcMain, {
   },
   recoverableFiles,
   settings,
+  supportedLinksIn,
   get appData() {
     return appData;
   },

@@ -447,7 +447,16 @@ async function pollCommands() {
     if (response.ok) {
       const payload = await response.json();
       for (const command of payload.commands || []) {
-        if (command.type === "open-media" && browserSafe(command.url)) {
+        if (command.type === "reload") {
+          // The app comes with a newer version. Reloading loads it when this
+          // runs from the app's folder; once per version, in case it does not.
+          const { reloadedFor } = await chrome.storage.local.get("reloadedFor");
+          if (reloadedFor !== command.version) {
+            await chrome.storage.local.set({ reloadedFor: command.version });
+            chrome.runtime.reload();
+            return;
+          }
+        } else if (command.type === "open-media" && browserSafe(command.url)) {
           await chrome.tabs.create({ active: true, url: command.url });
         } else if (command.type === "capture-active") {
           const [tab] = await chrome.tabs.query({

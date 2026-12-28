@@ -34,8 +34,10 @@ const failedSummary = $("#failedSummary");
 const layoutButtons = { grid: $("#gridLayout"), list: $("#listLayout") };
 let count = 0;
 let totalKnownSize = 0;
-let suggestedClipboardUrl = "";
 const clipboardInbox = [];
+// The copied text last put in the bar unasked, so it is offered only once.
+let autoPastedText = "";
+let autofillTimer;
 // Every link of each find, for the selection actions.
 const capturedMedia = new Map();
 // The card of each Instagram post, which gathers the post's videos.
@@ -284,6 +286,42 @@ batchCaptureButton.addEventListener("click", () => {
   captureUrls(urls);
 });
 
+function fillPasteBar(links) {
+  batchUrls.value = links.join(" ");
+  batchUrls.scrollLeft = 0;
+  const bar = batchUrls.closest(".paste-bar");
+  bar.classList.add("autofilled");
+  clearTimeout(autofillTimer);
+  autofillTimer = setTimeout(() => bar.classList.remove("autofilled"), 1_200);
+}
+
+$("#pasteClipboard").addEventListener("click", async () => {
+  const { text } = await window.mediaScout.readClipboard();
+  const links = linksIn(text);
+  if (!links.length) {
+    showToast("The clipboard has no links.");
+    return;
+  }
+  autoPastedText = text;
+  const typed = linksIn(batchUrls.value);
+  fillPasteBar([...new Set([...typed, ...links])]);
+  batchUrls.focus();
+});
+
+// Coming back to the window with a supported link copied puts it in the bar,
+// ready for Enter. Never over what the user typed, and once per copy.
+export async function offerCopiedLink() {
+  if (state.preferences?.clipboardMode !== "fill" || batchUrls.value.trim()) {
+    return;
+  }
+  const { text, supported } = await window.mediaScout.readClipboard();
+  if (!supported.length || text === autoPastedText) return;
+  if (batchUrls.value.trim()) return;
+  autoPastedText = text;
+  fillPasteBar(supported);
+}
+window.addEventListener("focus", offerCopiedLink);
+
 let dropTimer;
 document.addEventListener("dragover", (event) => {
   event.preventDefault();
@@ -311,20 +349,51 @@ document.addEventListener("drop", async (event) => {
   await captureUrls(urls);
 });
 
-window.mediaScout.onClipboardSuggestion(({ url }) => {
-  suggestedClipboardUrl = url;
-  if (!clipboardInbox.includes(url)) clipboardInbox.push(url);
-  clipboardSuggestionText.textContent = `${clipboardInbox.length} supported URL${clipboardInbox.length === 1 ? "" : "s"} waiting in the clipboard inbox`;
+window.mediaScout.onClipboardSuggestion(({ urls }) => {
+  for (const url of urls) {
+    if (!clipboardInbox.includes(url)) clipboardInbox.push(url);
+  }
+  clipboardSuggestionText.textContent = `${plural(clipboardInbox.length, "copied link")} waiting to be added`;
   clipboardSuggestion.hidden = false;
 });
 $("#acceptClipboardButton").addEventListener("click", async () => {
   clipboardSuggestion.hidden = true;
-  await captureUrls(
-    clipboardInbox.length ? clipboardInbox.splice(0) : [suggestedClipboardUrl],
-  );
+  await captureUrls(clipboardInbox.splice(0));
 });
 $("#dismissClipboardButton").addEventListener("click", () => {
   clipboardSuggestion.hidden = true;
+  clipboardInbox.length = 0;
+});
+
+const isEditable = (target) =>
+  Boolean(target?.isContentEditable) ||
+  ["INPUT", "SELECT", "TEXTAREA"].includes(target?.tagName);
+
+// Ctrl+L goes to the link bar. Ctrl+V anywhere but a text field adds the
+// copied links straight away.
+document.addEventListener("keydown", async (event) => {
+  if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "l") {
+    event.preventDefault();
+    batchUrls.focus();
+    batchUrls.select();
+    return;
+  }
+  if (key !== "v" || isEditable(event.target)) return;
+  if (document.querySelector("dialog[open]")) return;
+  event.preventDefault();
+  const { text } = await window.mediaScout.readClipboard();
+  const links = linksIn(text);
+  if (!links.length) {
+    showToast("The clipboard has no links.");
+    return;
+  }
+  autoPastedText = text;
+  if (linksIn(batchUrls.value).every((link) => links.includes(link))) {
+    batchUrls.value = "";
+  }
+  await captureUrls(links);
 });
 
 $("#selectAllMedia").addEventListener("click", () => {

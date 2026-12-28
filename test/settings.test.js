@@ -54,6 +54,27 @@ test("keeps settings, encrypting the pairing code and the browsers' keys", (t) =
   assert.equal(second.preferences.maxHeight, 720);
 });
 
+test("turns the old clipboard switch into the clipboard mode", (t) => {
+  const { create, file } = setup(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ preferences: { clipboardMonitoring: true } }),
+  );
+  const watching = create();
+  watching.load();
+  assert.equal(watching.preferences.clipboardMode, "watch");
+  assert.equal("clipboardMonitoring" in watching.preferences, false);
+
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ preferences: { clipboardMonitoring: false } }),
+  );
+  const notWatching = create();
+  notWatching.load();
+  assert.equal(notWatching.preferences.clipboardMode, "fill");
+});
+
 test("never keeps the rights confirmation between sessions", (t) => {
   const { create } = setup(t);
   const first = create();
